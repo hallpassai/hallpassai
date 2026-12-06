@@ -15,6 +15,7 @@ import {
   configureAgent,
   addModelToAgent,
   buildEphemeralLaunchSpec,
+  installTimeHookForAgent,
   resolveRealBinary,
   prepareCodexSubscriptionResume,
   pauseAgent,
@@ -33,6 +34,10 @@ import {
   fetchLiveModels,
   fetchCatalogDetails,
   fetchCliUsage,
+  parseCliTimeDuration,
+  formatCliTimeDuration,
+  fetchCliTime,
+  updateCliTime,
   verifyGatewayReachable,
   sendPairingStatus,
   revokeServerToken,
@@ -143,7 +148,8 @@ ${bold("Usage:")}
   npx hallpassai add [MODEL-ID] [--harness <name>]
   npx hallpassai models [--provider <name>] [--search <query>]
   npx hallpassai use [MODEL-ID] [-r <level>] [--harness <name>]
-  npx hallpassai run [HARNESS] [MODEL-ID] [tool-args...]
+  npx hallpassai run [--time <dur>] [HARNESS] [MODEL-ID] [tool-args...]
+  npx hallpassai time [5s..3m | off | status] [--harness <name>] [--floor <pct>] [--install-hooks]
   npx hallpassai pause | resume [--harness <name>]
   npx hallpassai pause codex --continue [--model <id>]
   npx hallpassai usage | status | doctor [--json]
@@ -153,6 +159,9 @@ ${bold("Options:")}
   --harness <name>       Target a specific tool (${SUPPORTED_AGENTS.join(", ")})
   -r, --reasoning <lvl>  Set reasoning depth (auto, none, minimal, low, medium, high, max, xhigh, ultra)
   -m, --model <id>       Choose an explicit model
+  --time <dur>           Timed saver wait budget for \`run\` (5s..3m, e.g. 30s, 1m, 2m)
+  --floor <pct>          Optional minimum discount floor (0..99.99) for timed mode
+  --install-hooks        Install zero-token in-session \`/time\` hooks for configured harnesses
   --provider <name>      Filter \`models\` list by provider (e.g. Anthropic, OpenAI, DeepSeek)
   --search <query>       Search \`models\` list by name or ID
   --no-browser           Print login URL without opening a browser (for SSH / remote shells)
@@ -204,7 +213,7 @@ function printQuickControls(agent, _appliedModel) {
 
 // Older callers can put HallPass launch options between the harness and an explicit
 // separator. Match that whole prefix so a native flag's values and literal -- survive.
-const legacyRunOptions = new Set(["--origin", "--model", "-m", "--reasoning", "--effort", "-r"]);
+const legacyRunOptions = new Set(["--origin", "--model", "-m", "--reasoning", "--effort", "-r", "--time", "--turn-time", "--floor"]);
 function isLegacyRunPrefix(argv, start, separator, hasModel) {
   if (start >= separator) return false;
   for (let i = start; i < separator; i++) {
@@ -229,6 +238,9 @@ export function parseArgs(argv) {
     code: null,
     modelArg: null,
     reasoning: null,
+    timeArg: null,
+    floorArg: null,
+    installHooks: false,
     provider: null,
     search: null,
     agent: null,
@@ -298,6 +310,36 @@ export function parseArgs(argv) {
     }
     if (a === "--continue") {
       out.continueThread = true;
+      continue;
+    }
+    if (a === "--install-hooks") {
+      out.installHooks = true;
+      continue;
+    }
+    if (a === "--time" || a === "--turn-time") {
+      const next = argv[++i];
+      if (!next || next.startsWith("-")) {
+        throw new Error(`Missing value for ${a}.`);
+      }
+      out.timeArg = next;
+      continue;
+    }
+    if (a.startsWith("--time=") || a.startsWith("--turn-time=")) {
+      out.timeArg = a.slice(a.indexOf("=") + 1);
+      if (!out.timeArg) throw new Error(`Missing value for ${a.split("=")[0]}.`);
+      continue;
+    }
+    if (a === "--floor" || a === "--min-discount") {
+      const next = argv[++i];
+      if (!next || next.startsWith("-")) {
+        throw new Error(`Missing value for ${a}.`);
+      }
+      out.floorArg = next;
+      continue;
+    }
+    if (a.startsWith("--floor=") || a.startsWith("--min-discount=")) {
+      out.floorArg = a.slice(a.indexOf("=") + 1);
+      if (!out.floorArg) throw new Error(`Missing value for ${a.split("=")[0]}.`);
       continue;
     }
     if (a === "--coexist") {
@@ -443,6 +485,7 @@ export function parseArgs(argv) {
           "add",
           "run",
           "launch",
+          "time",
         ].includes(a)
       ) {
         out.command =
@@ -466,7 +509,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (
-      ["run", "pause", "resume", "uninstall", "undo", "status", "doctor", "usage"].includes(
+      ["run", "pause", "resume", "uninstall", "undo", "status", "doctor", "usage", "time"].includes(
         out.command,
       ) &&
       !out.agent
@@ -476,6 +519,10 @@ export function parseArgs(argv) {
         out.agent = normalized;
         continue;
       }
+    }
+    if (out.command === "time" && !out.timeArg) {
+      out.timeArg = a;
+      continue;
     }
     if ((out.command === "use" || out.command === "add" || out.command === "run") && !out.modelArg) {
       out.modelArg = a;
@@ -1756,11 +1803,15 @@ export async function main(
     }
     const validatedApiBase = validateEndpointUrl(entry.apiBase);
     const chosenReasoning = args.reasoning || entry.reasoning || null;
+    const chosenTimeSeconds =
+      args.timeArg != null ? parseCliTimeDuration(args.timeArg, { allowOff: true }) : null;
     const spec = buildEphemeralLaunchSpec(chosenAgent, {
       token: entry.token,
       apiBase: validatedApiBase,
       model: chosenModel,
       reasoning: chosenReasoning,
+      timeSeconds: chosenTimeSeconds,
+      minDiscountPct: args.floorArg,
       catalogModels,
       extraArgs: args.passThroughArgs,
     });
@@ -1782,6 +1833,94 @@ export async function main(
       );
     }
     return runHarness(chosenAgent, spec.command, spec.args, spec.env);
+  }
+
+  if (args.command === "time") {
+    if (!validateAgentFlag()) return 1;
+    const creds = readStoredCredentials();
+    const configured = Object.keys(creds.keys || {});
+    if (!configured.length) {
+      console.error("No HallPass tools are paired yet. Run `npx hallpassai auth` first.");
+      return 1;
+    }
+    const targets =
+      args.agent && args.agent !== "all"
+        ? creds.keys[args.agent]
+          ? [args.agent]
+          : []
+        : configured;
+    if (!targets.length) {
+      console.error(`Set up ${args.agent} first with \`npx hallpassai setup ${args.agent}\`.`);
+      return 1;
+    }
+    if (args.installHooks) {
+      for (const a of targets) {
+        const res = installTimeHookForAgent(a);
+        if (res.installed) {
+          console.log(`${green("✓")} Installed zero-token \`/time\` hook for ${bold(a)}`);
+          for (const f of res.files) console.log(`  ${dim("updated")} ${cleanLog(f)}`);
+        } else if (a === "opencode") {
+          console.log(`${dim("•")} ${bold(a)}: use \`!hallpassai time 60s\` in TUI shell mode`);
+        } else if (a === "cursor") {
+          console.log(`${dim("•")} ${bold(a)}: use \`npx hallpassai time 60s --harness cursor\` or model suffix \`<model>@60s\``);
+        }
+      }
+      if (!args.timeArg && !args.floorArg) return 0;
+    }
+    const isStatusOnly =
+      (!args.timeArg && !args.floorArg) ||
+      String(args.timeArg || "").toLowerCase() === "status";
+    const results = [];
+    for (const a of targets) {
+      const entry = creds.keys[a];
+      if (!entry?.token || !entry?.apiBase) continue;
+      if (isStatusOnly) {
+        const res = await fetchCliTime(
+          { origin: args.origin, apiBase: entry.apiBase, token: entry.token },
+          fetcher ? { fetcher } : undefined,
+        );
+        if (!res) {
+          console.error(red(`Could not read timed mode for ${cleanLog(a)}.`));
+          return 1;
+        }
+        results.push({ harness: a, timed: res.timed });
+        if (!args.json) {
+          const t = res.timed;
+          const desc = t.enabled
+            ? `${green(t.duration)} · Saver -${t.burnDiscountPct}%${t.minDiscountPct != null ? ` · floor ${t.minDiscountPct}%` : ""}`
+            : dim("off (instant)");
+          console.log(`${bold(a)}  ${desc}`);
+        }
+      } else {
+        const waitSeconds =
+          args.timeArg != null ? parseCliTimeDuration(args.timeArg, { allowOff: true }) : undefined;
+        const res = await updateCliTime(
+          {
+            origin: args.origin,
+            apiBase: entry.apiBase,
+            token: entry.token,
+            ...(waitSeconds !== undefined ? { waitSeconds } : {}),
+            ...(args.floorArg != null ? { minDiscountPct: args.floorArg } : {}),
+          },
+          fetcher ? { fetcher } : undefined,
+        );
+        results.push({ harness: a, timed: res.timed });
+        if (!args.json) {
+          const t = res.timed;
+          if (t.enabled) {
+            console.log(
+              `${green("✓")} ${bold(a)} timed mode → ${green(t.duration)} (Saver -${t.burnDiscountPct}%${t.minDiscountPct != null ? `, floor ${t.minDiscountPct}%` : ""}) · takes effect on next request`,
+            );
+          } else {
+            console.log(`${green("✓")} ${bold(a)} timed mode → ${dim("off (instant)")} · takes effect on next request`);
+          }
+        }
+      }
+    }
+    if (args.json) {
+      console.log(JSON.stringify({ ok: true, results }, null, 2));
+    }
+    return 0;
   }
 
   if (args.command === "models") {

@@ -1634,3 +1634,155 @@ test("cline adapter writes 0600 providers.json, preserves existing providers, su
     assert.equal(restoredCfg.providers["openai-compatible"], undefined);
     assert.equal(fs.existsSync(applied.backup), false);
   }));
+
+test("timed mode CLI command, ephemeral run --time across all harnesses, and zero-token /time hook", async () => {
+  assert.deepEqual(
+    {
+      cmd: parseArgs(["time", "60s", "--harness", "claude-code"]).command,
+      timeArg: parseArgs(["time", "60s", "--harness", "claude-code"]).timeArg,
+      agent: parseArgs(["time", "60s", "--harness", "claude-code"]).agent,
+    },
+    { cmd: "time", timeArg: "60s", agent: "claude-code" },
+  );
+  assert.equal(parseArgs(["run", "--time", "90s", "codex", "gpt-6.1-sol"]).timeArg, "90s");
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "hp-time-test-"));
+  let savedWait = null;
+  let savedFloor = null;
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/api/core/cli/time" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          timed: {
+            enabled: savedWait != null,
+            waitSeconds: savedWait,
+            duration: savedWait ? `${savedWait}s` : "off",
+            burnDiscountPct: savedWait >= 60 ? 15 : savedWait >= 30 ? 10 : savedWait ? 5 : 0,
+            minDiscountPct: savedFloor,
+          },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/api/core/cli/time" && req.method === "POST") {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (Object.hasOwn(body, "waitSeconds")) savedWait = body.waitSeconds;
+      if (Object.hasOwn(body, "minDiscountPct")) savedFloor = Number(body.minDiscountPct);
+      if (savedWait == null) savedFloor = null;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          timed: {
+            enabled: savedWait != null,
+            waitSeconds: savedWait,
+            duration: savedWait ? `${savedWait}s` : "off",
+            burnDiscountPct: savedWait >= 60 ? 15 : savedWait >= 30 ? 10 : savedWait ? 5 : 0,
+            minDiscountPct: savedFloor,
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const apiBase = `http://127.0.0.1:${port}/v1`;
+  const prevHome = process.env.HOME;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  try {
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    configureAgent("claude-code", { ...SAMPLE_PAYLOAD, apiBase }, { homeDir: home });
+    configureAgent("codex", { ...SAMPLE_PAYLOAD, apiBase }, { homeDir: home });
+    configureAgent("opencode", { ...SAMPLE_PAYLOAD, apiBase }, { homeDir: home });
+    configureAgent("copilot", { ...SAMPLE_PAYLOAD, apiBase }, { homeDir: home });
+    configureAgent("cline", { ...SAMPLE_PAYLOAD, apiBase }, { homeDir: home });
+
+    // Verify OpenCode configured timeout for long timed waits
+    const ocDisk = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
+    assert.equal(ocDisk.provider.hallpass.options.timeout, 300000);
+
+    // Ephemeral run --time launch specs across all 5 CLI harnesses
+    const claudeSpec = buildEphemeralLaunchSpec("claude-code", {
+      homeDir: home, token: SAMPLE_PAYLOAD.token, apiBase, model: "claude-sonnet-4-6", timeSeconds: 60,
+    });
+    assert.match(claudeSpec.env.ANTHROPIC_CUSTOM_HEADERS, /X-HallPass-Wait-Seconds: 60/);
+    const settingsIdx = claudeSpec.args.indexOf("--settings");
+    const claudeInline = JSON.parse(claudeSpec.args[settingsIdx + 1]);
+    assert.ok(claudeInline.hooks?.UserPromptSubmit?.[0]?.hooks?.[0]?.command?.includes("time-hook.mjs"));
+
+    const codexSpec = buildEphemeralLaunchSpec("codex", {
+      homeDir: home, token: SAMPLE_PAYLOAD.token, apiBase, model: "gpt-6.1-sol", timeSeconds: 90,
+    });
+    assert.match(codexSpec.args[1], /"X-HallPass-Wait-Seconds"="90"/);
+
+    const ocSpec = buildEphemeralLaunchSpec("opencode", {
+      homeDir: home, token: SAMPLE_PAYLOAD.token, apiBase, model: "deepseek-v4.1-flash", timeSeconds: 45,
+    });
+    const ocInline = JSON.parse(ocSpec.env.OPENCODE_CONFIG_CONTENT);
+    assert.equal(ocInline.provider.hallpass.options.timeout, 300000);
+    assert.equal(ocInline.provider.hallpass.options.headers["X-HallPass-Wait-Seconds"], "45");
+
+    const copilotSpec = buildEphemeralLaunchSpec("copilot", {
+      homeDir: home, token: SAMPLE_PAYLOAD.token, apiBase, model: "gpt-6.1-sol", timeSeconds: 60,
+    });
+    assert.match(copilotSpec.env.COPILOT_PROVIDER_HEADERS, /X-HallPass-Wait-Seconds: 60/);
+
+    const clineSpec = buildEphemeralLaunchSpec("cline", {
+      homeDir: home, token: SAMPLE_PAYLOAD.token, apiBase, model: "claude-opus-5.5", timeSeconds: 60,
+    });
+    assert.ok(clineSpec.args.includes("--hooks-dir"));
+    const clineRunCfg = JSON.parse(
+      fs.readFileSync(path.join(clineSpec.env.CLINE_DIR, "data", "settings", "providers.json"), "utf8"),
+    );
+    assert.equal(clineRunCfg.providers["openai-compatible"].settings.baseUrl, `${apiBase}/time/60`);
+
+    // CLI `hallpassai time` command end-to-end
+    assert.equal(await cliMain(["time", "60s", "--harness", "claude-code", "--install-hooks"], { interactive: false }), 0);
+    assert.equal(savedWait, 60);
+
+    // Execute generated zero-token time-hook.mjs asynchronously (so our in-process mock HTTP server stays responsive!)
+    const hookScript = path.join(home, ".config", "hallpass", "time-hook.mjs");
+    const { spawn } = await import("node:child_process");
+    const runHook = (harness, stdinObj) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [hookScript, harness], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout }));
+        child.stdin.end(JSON.stringify(stdinObj));
+      });
+
+    const normalOut = await runHook("claude-code", { prompt: "refactor this function" });
+    assert.equal(normalOut.status, 0);
+    assert.equal(normalOut.stdout, "{}");
+
+    const timeOut = await runHook("claude-code", { prompt: "/time 45s" });
+    assert.equal(timeOut.status, 0);
+    const parsedHook = JSON.parse(timeOut.stdout);
+    assert.equal(parsedHook.decision, "block");
+    assert.match(parsedHook.reason, /45s/);
+    assert.equal(savedWait, 45);
+
+    const clineHookOut = await runHook("cline", { prompt: "/time off" });
+    assert.equal(clineHookOut.status, 0);
+    assert.equal(JSON.parse(clineHookOut.stdout).cancel, true);
+    assert.equal(savedWait, null);
+  } finally {
+    process.env.HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    server.closeAllConnections?.();
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -537,3 +537,93 @@ export async function fetchCliUsage(
     return null;
   }
 }
+
+export function parseCliTimeDuration(raw, { allowOff = true } = {}) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (allowOff && raw === 0) return null;
+    if (!Number.isInteger(raw) || raw < 5 || raw > 180) {
+      throw new Error("Timed wait duration must be between 5s and 3m (5-180 seconds).");
+    }
+    return raw;
+  }
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return null;
+  if (allowOff && ["off", "none", "instant", "0", "0s"].includes(text)) return null;
+  let seconds = 0;
+  const compound = /^(\d{1,2})m(\d{1,2})s$/.exec(text);
+  if (compound) {
+    seconds = Number(compound[1]) * 60 + Number(compound[2]);
+  } else {
+    const simple = /^(\d{1,3})([sm])?$/.exec(text);
+    if (!simple) {
+      throw new Error("Timed wait duration must be between 5s and 3m (e.g. 30s, 1m, 90s, 3m, or off).");
+    }
+    seconds = Number(simple[1]) * (simple[2] === "m" ? 60 : 1);
+  }
+  if (!Number.isInteger(seconds) || seconds < 5 || seconds > 180) {
+    throw new Error("Timed wait duration must be between 5s and 3m (5-180 seconds).");
+  }
+  return seconds;
+}
+
+export function formatCliTimeDuration(seconds) {
+  if (!Number.isInteger(seconds) || seconds <= 0) return "off";
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
+export async function fetchCliTime(
+  { origin, apiBase, token } = {},
+  { fetcher = fetch } = {},
+) {
+  if (typeof token !== "string" || !/^hp_live_[A-Za-z0-9_-]{43}$/.test(token)) {
+    return null;
+  }
+  try {
+    const safeOrigin = originFromApiBase(apiBase, origin);
+    const res = await fetcher(`${safeOrigin}/api/core/cli/time`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(8000),
+      redirect: "error",
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return body?.ok ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateCliTime(
+  { origin, apiBase, token, waitSeconds, minDiscountPct } = {},
+  { fetcher = fetch } = {},
+) {
+  if (typeof token !== "string" || !/^hp_live_[A-Za-z0-9_-]{43}$/.test(token)) {
+    throw new Error("Missing or invalid HallPass API key.");
+  }
+  const safeOrigin = originFromApiBase(apiBase, origin);
+  const payload = {};
+  if (waitSeconds !== undefined) payload.waitSeconds = waitSeconds;
+  if (minDiscountPct !== undefined) payload.minDiscountPct = minDiscountPct;
+  const res = await fetcher(`${safeOrigin}/api/core/cli/time`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000),
+    redirect: "error",
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body?.ok) {
+    const msg =
+      body?.error?.message ||
+      body?.error ||
+      `Failed to update HallPass timed mode (HTTP ${res.status}).`;
+    throw new Error(String(msg));
+  }
+  return body;
+}

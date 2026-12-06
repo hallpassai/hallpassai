@@ -1192,6 +1192,7 @@ export function configureAgent(
           name: "HallPass",
           options: {
             baseURL: apiBase,
+            timeout: 300000,
           },
           models: modelEntries,
         },
@@ -1744,6 +1745,180 @@ export function addModelToAgent(
   throw new Error(`Unsupported agent: ${agent}`);
 }
 
+export function timeHookScriptPath(homeDir = os.homedir()) {
+  return path.join(hallpassDir(homeDir), "time-hook.mjs");
+}
+
+export function ensureTimeHookScript(homeDir = os.homedir()) {
+  const hookPath = timeHookScriptPath(homeDir);
+  const credsFile = path.join(hallpassDir(homeDir), "credentials.json");
+  const script = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+const HARNESS = process.argv[2] || "claude-code";
+const CREDS_PATH = ${JSON.stringify(credsFile)};
+const USAGE = "Use /time [5s-3m | off | status] [floor 0-99.99]";
+
+function parseDuration(raw) {
+  const t = String(raw || "").trim().toLowerCase();
+  if (!t || ["off", "none", "instant", "0", "0s"].includes(t)) return null;
+  let sec = 0;
+  const compound = /^(\\d{1,2})m(\\d{1,2})s$/.exec(t);
+  if (compound) sec = Number(compound[1]) * 60 + Number(compound[2]);
+  else {
+    const simple = /^(\\d{1,3})([sm])?$/.exec(t);
+    if (!simple) throw new Error(USAGE);
+    sec = Number(simple[1]) * (simple[2] === "m" ? 60 : 1);
+  }
+  if (!Number.isInteger(sec) || sec < 5 || sec > 180) throw new Error(USAGE);
+  return sec;
+}
+
+function blockResponse(message) {
+  if (HARNESS === "cline") {
+    return JSON.stringify({ cancel: true, errorMessage: message });
+  }
+  return JSON.stringify({ decision: "block", reason: message });
+}
+
+async function main() {
+  const raw = fs.readFileSync(0, "utf8");
+  let payload = {};
+  try { payload = JSON.parse(raw || "{}"); } catch {}
+  const prompt = String(
+    payload.prompt ?? payload.user_prompt ?? payload.lastUserInput ?? payload.message ?? ""
+  ).trim();
+  if (!/^\\/time(?:[ \\t]+[^\\r\\n]*)?$/i.test(prompt)) {
+    process.stdout.write("{}");
+    return;
+  }
+  const parts = prompt.split(/[ \\t]+/).slice(1);
+  let creds = {};
+  try { creds = JSON.parse(fs.readFileSync(CREDS_PATH, "utf8")); } catch {}
+  const entry = creds?.keys?.[HARNESS] || Object.values(creds?.keys || {})[0];
+  if (!entry?.token || !entry?.apiBase) {
+    process.stdout.write(blockResponse("HallPass is not paired yet. Run: npx hallpassai auth"));
+    return;
+  }
+  const origin = new URL(entry.apiBase).origin;
+  const headers = { Authorization: "Bearer " + entry.token };
+  if (parts.length === 0 || parts[0].toLowerCase() === "status") {
+    const res = await fetch(origin + "/api/core/cli/time", {
+      method: "GET", headers, signal: AbortSignal.timeout(4000), redirect: "error",
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) throw new Error("Could not read HallPass timed mode.");
+    const t = data.timed;
+    const msg = t.enabled
+      ? \`HallPass timed mode (\${HARNESS}): \${t.duration} · Saver -\${t.burnDiscountPct}%\${t.minDiscountPct != null ? \` · floor \${t.minDiscountPct}%\` : ""}\`
+      : \`HallPass timed mode (\${HARNESS}): off (instant)\`;
+    process.stdout.write(blockResponse(msg));
+    return;
+  }
+  const waitSeconds = parseDuration(parts[0]);
+  const body = { waitSeconds };
+  if (parts[1] && parts[1].toLowerCase() === "floor" && parts[2]) {
+    body.minDiscountPct = parts[2].replace(/%$/, "");
+  } else if (parts.length > 1) {
+    throw new Error(USAGE);
+  }
+  const res = await fetch(origin + "/api/core/cli/time", {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(4000),
+    redirect: "error",
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error?.message || "Could not update HallPass timed mode.");
+  }
+  const t = data.timed;
+  const msg = t.enabled
+    ? \`HallPass timed mode (\${HARNESS}) set to \${t.duration} (Saver -\${t.burnDiscountPct}% on next request)\`
+    : \`HallPass timed mode (\${HARNESS}) disabled (instant mode on next request)\`;
+  process.stdout.write(blockResponse(msg));
+}
+
+main().catch((err) => {
+  process.stdout.write(blockResponse(err?.message || USAGE));
+});
+`;
+  writePrivateFile(hookPath, script, 0o700);
+  return hookPath;
+}
+
+export function installTimeHookForAgent(
+  agent,
+  { homeDir = os.homedir(), env = process.env } = {},
+) {
+  const hookPath = ensureTimeHookScript(homeDir);
+  const cmd = `${shSingleQuote(process.execPath)} ${shSingleQuote(hookPath)} ${agent}`;
+  const isHallPassTimeHook = (entry) =>
+    typeof entry?.command === "string" && entry.command.includes("time-hook.mjs");
+
+  if (agent === "claude-code") {
+    const creds = readStoredCredentials(homeDir);
+    const entry = creds.keys?.["claude-code"];
+    const targetPath =
+      entry?.mode === "coexist"
+        ? path.join(hallpassDir(homeDir), "claude-settings.json")
+        : path.join(homeDir, ".claude", "settings.json");
+    const cfg = readJsonSafe(targetPath);
+    const hooks = cfg.hooks && typeof cfg.hooks === "object" ? { ...cfg.hooks } : {};
+    const existing = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];
+    const filtered = existing.filter(
+      (g) => !(Array.isArray(g?.hooks) && g.hooks.some(isHallPassTimeHook)),
+    );
+    hooks.UserPromptSubmit = [
+      ...filtered,
+      { hooks: [{ type: "command", command: cmd, timeout: 5 }] },
+    ];
+    writePrivateFile(targetPath, JSON.stringify({ ...cfg, hooks }, null, 2) + "\n", 0o600);
+    return { installed: true, files: [hookPath, targetPath] };
+  }
+
+  if (agent === "codex") {
+    const codexHooksPath = path.join(resolveCodexDir(homeDir, env), "hooks.json");
+    const cfg = readJsonSafe(codexHooksPath);
+    const hooks = cfg.hooks && typeof cfg.hooks === "object" ? { ...cfg.hooks } : {};
+    const existing = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];
+    const filtered = existing.filter(
+      (g) => !(Array.isArray(g?.hooks) && g.hooks.some(isHallPassTimeHook)),
+    );
+    hooks.UserPromptSubmit = [
+      ...filtered,
+      { hooks: [{ type: "command", command: cmd, timeout: 5 }] },
+    ];
+    writePrivateFile(codexHooksPath, JSON.stringify({ ...cfg, hooks }, null, 2) + "\n", 0o600);
+    return { installed: true, files: [hookPath, codexHooksPath] };
+  }
+
+  if (agent === "copilot") {
+    const copilotHookPath = path.join(homeDir, ".copilot", "hooks", "hallpass-time.json");
+    const payload = {
+      version: 1,
+      hooks: {
+        userPromptSubmitted: [
+          { type: "command", bash: cmd, timeoutSec: 5 },
+        ],
+      },
+    };
+    writePrivateFile(copilotHookPath, JSON.stringify(payload, null, 2) + "\n", 0o600);
+    return { installed: true, files: [hookPath, copilotHookPath] };
+  }
+
+  if (agent === "cline") {
+    const clineHookDir = path.join(hallpassDir(homeDir), "cline-hooks");
+    const clineHook = path.join(clineHookDir, "UserPromptSubmit");
+    writePrivateFile(clineHook, `#!/bin/sh\nexec ${cmd}\n`, 0o700);
+    return { installed: true, files: [hookPath, clineHook], hooksDir: clineHookDir };
+  }
+
+  return { installed: false, files: [hookPath] };
+}
+
 export function buildEphemeralLaunchSpec(
   agent,
   {
@@ -1751,6 +1926,8 @@ export function buildEphemeralLaunchSpec(
     apiBase,
     model,
     reasoning = null,
+    timeSeconds = null,
+    minDiscountPct = null,
     catalogModels = [],
     extraArgs = [],
     env = process.env,
@@ -1759,6 +1936,14 @@ export function buildEphemeralLaunchSpec(
 ) {
   const anthropicBase = apiBase.replace(/\/v1\/?$/, "");
   const cleanEnv = { ...env };
+  const timedWaitStr =
+    Number.isInteger(timeSeconds) && timeSeconds >= 5 && timeSeconds <= 180
+      ? String(timeSeconds)
+      : null;
+  const timedFloorStr =
+    minDiscountPct != null && String(minDiscountPct).trim() !== ""
+      ? String(minDiscountPct).trim()
+      : null;
   if (agent === "claude-code") {
     const claudeBin = resolveRealBinary("claude", cleanEnv, homeDir);
     const claudeModels = catalogModels.filter(
@@ -1781,13 +1966,25 @@ export function buildEphemeralLaunchSpec(
       mappedEffort && supportsReasoningId(model) ? mappedEffort : null;
     const entry = readStoredCredentials(homeDir).keys?.["claude-code"];
     const picker = entry ? readJsonSafe(claudePickerSettingsPath(entry, homeDir)).modelPicker : null;
+    const hookPath = ensureTimeHookScript(homeDir);
+    const hookCmd = `${shSingleQuote(process.execPath)} ${shSingleQuote(hookPath)} claude-code`;
     const inlineSettings = {
       ...(claudeEffort ? { effortLevel: claudeEffort } : {}),
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: hookCmd, timeout: 5 }] },
+        ],
+      },
       modelPicker: {
         replaceBuiltInOptions: Boolean(picker?.replaceBuiltInOptions),
         options: buildClaudeModelPickerOptions(model, catalogModels, picker?.options || []),
       },
     };
+    const customHeaders = [
+      ...(cleanEnv.ANTHROPIC_CUSTOM_HEADERS ? [cleanEnv.ANTHROPIC_CUSTOM_HEADERS.trim()] : []),
+      ...(timedWaitStr ? [`X-HallPass-Wait-Seconds: ${timedWaitStr}`] : []),
+      ...(timedFloorStr ? [`X-HallPass-Min-Discount: ${timedFloorStr}`] : []),
+    ].filter(Boolean);
     return {
       command: claudeBin,
       args: claudeSessionCommands.includes(extraArgs[0]) ||
@@ -1802,6 +1999,7 @@ export function buildEphemeralLaunchSpec(
         ANTHROPIC_MODEL: model,
         CLAUDE_CODE_MAX_OUTPUT_TOKENS: "16384",
         CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+        ...(customHeaders.length ? { ANTHROPIC_CUSTOM_HEADERS: customHeaders.join("\n") } : {}),
         ...(defaultOpus ? { ANTHROPIC_DEFAULT_OPUS_MODEL: defaultOpus } : {}),
         ...(defaultSonnet ? { ANTHROPIC_DEFAULT_SONNET_MODEL: defaultSonnet } : {}),
         ...(defaultHaiku ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: defaultHaiku } : {}),
@@ -1824,8 +2022,12 @@ export function buildEphemeralLaunchSpec(
     // so an unavailable model can report it while ordinary Codex sessions still run.
     const separator = extraArgs.indexOf("--");
     const requireSearch = (separator < 0 ? extraArgs : extraArgs.slice(0, separator)).includes("--search");
-    const searchHeader = requireSearch ? ',http_headers={"X-HallPass-Require-Web-Search"="1"}' : "";
-    const providerInline = `model_providers.hallpass={name="HallPass",base_url=${tomlBasicString(apiBase)},${codexCatalogSetting(apiBase)},wire_api="responses",supports_websockets=false,requires_openai_auth=false,${auth}${searchHeader}}`;
+    const headerEntries = [];
+    if (requireSearch) headerEntries.push('"X-HallPass-Require-Web-Search"="1"');
+    if (timedWaitStr) headerEntries.push(`"X-HallPass-Wait-Seconds"=${tomlBasicString(timedWaitStr)}`);
+    if (timedFloorStr) headerEntries.push(`"X-HallPass-Min-Discount"=${tomlBasicString(timedFloorStr)}`);
+    const httpHeadersPart = headerEntries.length ? `,http_headers={${headerEntries.join(",")}}` : "";
+    const providerInline = `model_providers.hallpass={name="HallPass",base_url=${tomlBasicString(apiBase)},${codexCatalogSetting(apiBase)},wire_api="responses",supports_websockets=false,requires_openai_auth=false,${auth}${httpHeadersPart}}`;
     const isGpt6 = /^gpt-6/i.test(model);
     const rawEff =
       reasoning === "none"
@@ -1886,6 +2088,10 @@ export function buildEphemeralLaunchSpec(
     if (!entries[bareModel]) {
       entries[bareModel] = buildOpencodeModelEntry(mObj, { chosenModel: bareModel, ocEffort: eff });
     }
+    const ocHeaders = {
+      ...(timedWaitStr ? { "X-HallPass-Wait-Seconds": timedWaitStr } : {}),
+      ...(timedFloorStr ? { "X-HallPass-Min-Discount": timedFloorStr } : {}),
+    };
     const inlineCfg = {
       $schema: "https://opencode.ai/config.json",
       model: `hallpass/${bareModel}`,
@@ -1896,6 +2102,8 @@ export function buildEphemeralLaunchSpec(
           options: {
             baseURL: apiBase,
             apiKey: "{env:HALLPASS_API_KEY}",
+            timeout: 300000,
+            ...(Object.keys(ocHeaders).length ? { headers: ocHeaders } : {}),
           },
           models: entries,
         },
@@ -1946,7 +2154,11 @@ export function buildEphemeralLaunchSpec(
         COPILOT_MODEL: selected ? `${selected.provider}/${selectedModel}` : selectedModel,
         COPILOT_PROVIDER_MAX_OUTPUT_TOKENS: "16384",
         COPILOT_PROVIDER_VISION: "true",
-        COPILOT_PROVIDER_HEADERS: "X-Client-Name: copilot",
+        COPILOT_PROVIDER_HEADERS: [
+          "X-Client-Name: copilot",
+          ...(timedWaitStr ? [`X-HallPass-Wait-Seconds: ${timedWaitStr}`] : []),
+          ...(timedFloorStr ? [`X-HallPass-Min-Discount: ${timedFloorStr}`] : []),
+        ].join("\n"),
       },
     };
   }
@@ -1955,6 +2167,9 @@ export function buildEphemeralLaunchSpec(
     const clineBin = resolveRealBinary("cline", cleanEnv, homeDir);
     const runDir = path.join(hallpassDir(homeDir), "cline-run");
     const providersPath = path.join(runDir, "data", "settings", "providers.json");
+    const clineBaseUrl = timedWaitStr
+      ? `${apiBase.replace(/\/+$/, "")}/time/${timedWaitStr}`
+      : apiBase;
     const providersPayload = {
       version: 1,
       lastUsedProvider: "openai-compatible",
@@ -1965,7 +2180,7 @@ export function buildEphemeralLaunchSpec(
             provider: "openai-compatible",
             apiKey: token,
             model,
-            baseUrl: apiBase,
+            baseUrl: clineBaseUrl,
           },
           updatedAt: new Date().toISOString(),
           tokenSource: "manual",
@@ -1973,6 +2188,11 @@ export function buildEphemeralLaunchSpec(
       },
     };
     writePrivateFile(providersPath, JSON.stringify(providersPayload, null, 2) + "\n", 0o600);
+    const hasHooksFlag = extraArgs.some(
+      (a) => a === "--hooks-dir" || a.startsWith("--hooks-dir="),
+    );
+    const clineHookInstall =
+      timedWaitStr && !hasHooksFlag ? installTimeHookForAgent("cline", { homeDir, env: cleanEnv }) : null;
     const hasThinkingFlag = extraArgs.some(
       (a) => a === "--thinking" || a.startsWith("--thinking="),
     );
@@ -1986,10 +2206,11 @@ export function buildEphemeralLaunchSpec(
             : null;
     return {
       command: clineBin,
-      args:
-        mappedThinking && !hasThinkingFlag
-          ? ["--thinking", mappedThinking, ...extraArgs]
-          : [...extraArgs],
+      args: [
+        ...(clineHookInstall?.hooksDir ? ["--hooks-dir", clineHookInstall.hooksDir] : []),
+        ...(mappedThinking && !hasThinkingFlag ? ["--thinking", mappedThinking] : []),
+        ...extraArgs,
+      ],
       env: {
         ...cleanEnv,
         CLINE_DIR: runDir,
@@ -2544,6 +2765,7 @@ export function undoAgent(
       "claude-settings.json",
       "previous-state.json",
       "read-key.mjs",
+      "time-hook.mjs",
       "credentials.json",
     ]) {
       const fp = path.join(hallpassDir(homeDir), fn);

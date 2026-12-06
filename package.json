@@ -1,6 +1,6 @@
 {
   "name": "hallpassai",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "One-command setup connector for HallPass AI API gateway (Claude Code, Codex, OpenCode, Copilot CLI, Cursor, Cline).",
   "license": "MIT",
   "type": "module",
