@@ -4,6 +4,7 @@ import os from "node:os";
 import { spawnSync } from "node:child_process";
 import {
   assertNotSymlink,
+  credentialsPath,
   hallpassDir,
   helperScriptPath,
   readStoredCredentials,
@@ -844,6 +845,11 @@ export function configureAgent(
           `case "\${1:-}:\${2:-}" in --bg:--exec|--background:--exec) exec ${shSingleQuote(realClaude)} "$@" ;; esac`,
           `exec ${shSingleQuote(realClaude)} --settings ${shSingleQuote(sideSettingsPath)} "$@"`,
         ]);
+        const displayShimPath =
+          shimPath ===
+          path.join(path.resolve(homeDir), ".config", "hallpass", "bin", "claude-hp")
+            ? "~/.config/hallpass/bin/claude-hp"
+            : shimPath;
         return {
           agent,
           mode: "coexist",
@@ -852,7 +858,11 @@ export function configureAgent(
           files: [sideSettingsPath, shimPath],
           backup: null,
           launchCommand: `${shSingleQuote(shimPath)}`,
-          nextStep: `Run \`${shimPath}\` or \`npx hallpassai run claude\` (plain \`claude\` keeps your existing subscription login).`,
+          nextStep: [
+            `Resume an interrupted session right away: \`npx hallpassai run claude --continue\``,
+            `Launch a HallPass Claude session anytime: \`${displayShimPath}\` (or \`npx hallpassai run claude\`)`,
+            `Plain \`claude\` stays on your existing subscription (\`~/.claude/settings.json\` untouched).`,
+          ].join("\n  "),
         };
       }
       return {
@@ -2622,7 +2632,7 @@ export function pauseAgent(
   const creds = readStoredCredentials(homeDir);
   const targets =
     agent === "all"
-      ? Object.keys(creds.keys || {})
+      ? Object.keys(creds.keys || {}).filter((k) => SUPPORTED_AGENTS.includes(k))
       : creds.keys?.[agent]
         ? [agent]
         : [];
@@ -2682,7 +2692,7 @@ export function resumeAgent(
   const creds = readStoredCredentials(homeDir);
   const targets =
     agent === "all"
-      ? Object.keys(creds.keys || {})
+      ? Object.keys(creds.keys || {}).filter((k) => SUPPORTED_AGENTS.includes(k))
       : creds.keys?.[agent]
         ? [agent]
         : [];
@@ -2751,6 +2761,9 @@ export function undoAgent(
       if (!restored.includes(f)) restored.push(f);
     }
     clearPreviousAgentState(a, homeDir);
+  }
+  if (agent === "all") {
+    removeCredential("all", { homeDir });
   }
 
   const remainingKeys = Object.keys(readStoredCredentials(homeDir).keys || {});
@@ -2940,6 +2953,18 @@ export function inspectAgentConfig(
         note: ok
           ? "Credentials saved locally (set in Cursor → Settings → Models)"
           : "No stored Cursor credentials",
+      };
+    }
+    if (agent === "default") {
+      const ok = Boolean(saved?.token);
+      return {
+        ok,
+        configPath: credentialsPath(homeDir),
+        diskModel: saved?.model || null,
+        diskReasoning: saved?.reasoning || null,
+        note: ok
+          ? "signed in (no tool configs modified — run `npx hallpassai run <tool>` or `npx hallpassai setup <tool>`)"
+          : "No stored HallPass credentials",
       };
     }
     if (agent === "cline") {

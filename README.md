@@ -30,7 +30,7 @@ codex
 codex resume
 ```
 
-**Keep my current default** sets up a separate way to use HallPass. Codex has a native `codex -p hallpass` profile. OpenCode offers HallPass in `/models`. Claude Code and Copilot have separate launchers whose paths appear after setup. With Copilot as the default, open a new shell or source the file printed by setup. Cursor uses its desktop Models settings.
+**Keep my current default** sets up a separate way to use HallPass without overwriting your existing subscription login. In Claude Code, plain `claude` stays on your Anthropic subscription (`~/.claude/settings.json` untouched); run `npx hallpassai run claude --continue` to resume an interrupted local session right away or `~/.config/hallpass/bin/claude-hp` for new HallPass chats. Codex has a native `codex -p hallpass` profile. OpenCode offers HallPass in `/models`. Copilot prints a separate `~/.config/hallpass/bin/copilot-hp` launcher after setup. With Copilot as the default, open a new shell or source the file printed by setup. Cursor uses its desktop Models settings.
 
 Rerunning setup for the same tool reuses its saved HallPass credential. To pair from a remote terminal, get a code from [HallPass Connect](https://app.hallpassai.com/start.html#connect). For unattended setup, specify both a tool and a routing choice.
 
@@ -63,7 +63,7 @@ If Claude Code reports that its auto-mode classifier gave no verdict for a write
 ## Commands
 
 ```bash
-# Sign in via browser OAuth (alias: login) or pass a pairing code
+# Sign in without modifying tool configs (alias: login), or pass a pairing code
 npx hallpassai auth
 npx hallpassai auth HP-XXXX-XXXX
 
@@ -71,7 +71,7 @@ npx hallpassai auth HP-XXXX-XXXX
 npx hallpassai add
 npx hallpassai add abliteration-abliterated-model-large-v2
 npx hallpassai add deepseek-v4.1-flash --harness opencode
-npx hallpassai add claude-opus-5.5 --harness claude-code
+npx hallpassai add claude-sonnet-5.5 --harness claude-code
 
 # Browse live models or switch default model / reasoning depth
 npx hallpassai models --provider Anthropic
@@ -79,7 +79,8 @@ npx hallpassai use claude-opus-5.5 -r high
 npx hallpassai use   # interactive model picker
 
 # Run a single session in memory without editing dotfiles
-npx hallpassai run claude claude-opus-5.5
+npx hallpassai run claude --continue
+npx hallpassai run claude claude-sonnet-5.5
 npx hallpassai run claude --resume <session-id> --permission-mode manual
 npx hallpassai run codex gpt-6.1-sol exec "Review git diff"
 
@@ -88,7 +89,7 @@ npx hallpassai pause
 npx hallpassai pause codex --continue
 npx hallpassai resume
 
-# Check configured tools, live credit balance, and gateway health
+# Check configured tools, $1 = $1 prepaid balance, and gateway health
 npx hallpassai usage
 npx hallpassai status
 npx hallpassai doctor

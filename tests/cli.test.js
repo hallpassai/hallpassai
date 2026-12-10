@@ -1786,3 +1786,217 @@ test("timed mode CLI command, ephemeral run --time across all harnesses, and zer
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("config-free `hallpassai auth`, Claude coexist next-step clarity, and $1=$1 prepaid balance / claude-sonnet-5.5 strings", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-auth-coexist-"));
+  const fakeBin = path.join(dir, "fake-bin");
+  const runRecordPath = path.join(dir, "claude-run.json");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeBin, "claude"),
+    [
+      "#!/usr/bin/env python3",
+      "import json, os, sys",
+      `open(${JSON.stringify(runRecordPath)}, "w").write(json.dumps({"argv": sys.argv[1:], "model": os.environ.get("ANTHROPIC_MODEL"), "baseUrl": os.environ.get("ANTHROPIC_BASE_URL")}))`,
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const prevCfg = process.env.HALLPASS_CONFIG_DIR;
+  const prevDisableKc = process.env.HALLPASS_DISABLE_KEYCHAIN;
+  const prevHome = process.env.HOME;
+  const prevPath = process.env.PATH;
+  process.env.HALLPASS_CONFIG_DIR = path.join(dir, ".config", "hallpass");
+  process.env.HALLPASS_DISABLE_KEYCHAIN = "1";
+  process.env.HOME = dir;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+
+  // Pre-existing user Claude Code and Codex dotfiles & subscription credentials
+  const claudeDir = path.join(dir, ".claude");
+  const codexDir = path.join(dir, ".codex");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  fs.mkdirSync(codexDir, { recursive: true });
+  const origClaudeSettings = JSON.stringify({ permissions: { allow: ["Read"] } }, null, 2) + "\n";
+  const origCodexToml = 'model = "o3"\n';
+  fs.writeFileSync(path.join(claudeDir, "settings.json"), origClaudeSettings);
+  fs.writeFileSync(
+    path.join(claudeDir, ".credentials.json"),
+    JSON.stringify({ claudeAiOauth: { accessToken: "oauth_sub" } }),
+  );
+  fs.writeFileSync(path.join(codexDir, "config.toml"), origCodexToml);
+  fs.writeFileSync(
+    path.join(codexDir, "auth.json"),
+    JSON.stringify({ tokens: { access_token: "chatgpt_sub" } }),
+  );
+
+  const tok = "hp_live_" + "z".repeat(43);
+  const catalog = [
+    {
+      id: "claude-sonnet-5.5",
+      name: "Claude Sonnet 5.5",
+      provider: "Anthropic",
+      protocols: ["messages", "chat/completions"],
+    },
+    {
+      id: "gpt-6.1-sol",
+      name: "GPT-6.1 Sol",
+      provider: "OpenAI",
+      protocols: ["responses", "chat/completions"],
+    },
+  ];
+  let revoked = false;
+  const server = http.createServer(async (req, res) => {
+    for await (const _c of req) { /* drain */ }
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/core/pair/claim") {
+      res.end(
+        JSON.stringify({
+          operationId: "op_cfg_free_auth",
+          harness: "claude-code",
+          model: "claude-sonnet-5.5",
+          token: tok,
+          progressToken: "hp_pair_" + "z".repeat(43),
+          apiBase: `http://127.0.0.1:${server.address().port}/v1`,
+          models: catalog,
+        }),
+      );
+    } else if (req.url === "/api/core/catalog") {
+      res.end(JSON.stringify({ models: catalog }));
+    } else if (req.url === "/v1/models") {
+      res.end(JSON.stringify({ object: "list", data: catalog.map((m) => ({ id: m.id })) }));
+    } else if (req.url?.startsWith("/api/core/cli/usage")) {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          account: {
+            restricted: false,
+            debtMicros: "0",
+            availableMicros: "0",
+            heldMicros: "0",
+            completedRequests: 1,
+            totalCostMicros: "1000000",
+          },
+        }),
+      );
+    } else if (req.url === "/api/core/cli/revoke") {
+      revoked = true;
+      res.end(JSON.stringify({ ok: true, revoked: true }));
+    } else if (req.url === "/api/core/pair/status" || req.url === "/api/core/cli/event") {
+      res.end(JSON.stringify({ ok: true }));
+    } else {
+      res.statusCode = 404;
+      res.end("{}");
+    }
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
+  const captureLogs = async (fn) => {
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...a) => lines.push(a.join(" "));
+    try {
+      const code = await fn();
+      return { code, text: lines.join("\n") };
+    } finally {
+      console.log = origLog;
+    }
+  };
+
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // 1. `--dry-run` uses claude-sonnet-5.5 (never stale claude-sonnet-4-6) and previews config-free auth
+    const dryAuth = await captureLogs(() => cliMain(["auth", "--dry-run", "--origin", base]));
+    assert.equal(dryAuth.code, 0);
+    assert.match(dryAuth.text, /claude-sonnet-5\.5/);
+    assert.doesNotMatch(dryAuth.text, /claude-sonnet-4-6/);
+    const drySetup = await captureLogs(() => cliMain(["setup", "claude-code", "--dry-run", "--origin", base]));
+    assert.equal(drySetup.code, 0);
+    assert.match(drySetup.text, /claude-sonnet-5\.5/);
+    assert.doesNotMatch(drySetup.text, /claude-sonnet-4-6/);
+
+    // 2. Bare `npx hallpassai auth [CODE]` stores credentials cleanly WITHOUT mutating tool dotfiles
+    const authRes = await captureLogs(() => cliMain(["auth", "HPL-ABCD-2345", "--origin", base]));
+    assert.equal(authRes.code, 0);
+    assert.match(authRes.text, /tool configs untouched/);
+    const credFile = path.join(dir, ".config", "hallpass", "credentials.json");
+    const savedCreds = JSON.parse(fs.readFileSync(credFile, "utf8"));
+    assert.equal(savedCreds.keys.default.token, tok);
+    assert.equal(savedCreds.keys.default.model, "claude-sonnet-5.5");
+    assert.equal(savedCreds.keys["claude-code"], undefined);
+    assert.equal(savedCreds.keys.codex, undefined);
+    assert.equal(fs.readFileSync(path.join(claudeDir, "settings.json"), "utf8"), origClaudeSettings);
+    assert.equal(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8"), origCodexToml);
+    assert.equal(fs.existsSync(path.join(dir, ".config", "hallpass", "claude-settings.json")), false);
+    assert.equal(fs.existsSync(path.join(codexDir, "hallpass.config.toml")), false);
+
+    // 3. `status`, `doctor`, `usage`, and `run claude --continue` work immediately after config-free `auth`
+    const statusRes = await captureLogs(() => cliMain(["status", "--origin", base]));
+    assert.equal(statusRes.code, 0);
+    assert.match(
+      statusRes.text,
+      /Out of credits — add a \$5\+ prepaid balance \(\$0 fee, never expires\) at https:\/\/app\.hallpassai\.com\/start\.html\?pack=deposit_5_v1#billing or run `npx hallpassai pause`\./,
+    );
+    assert.doesNotMatch(statusRes.text, /2x/);
+    assert.equal((await captureLogs(() => cliMain(["doctor", "--origin", base]))).code, 0);
+    assert.equal((await captureLogs(() => cliMain(["usage", "--origin", base]))).code, 0);
+
+    assert.equal(await cliMain(["run", "claude", "--continue", "--origin", base]), 0);
+    const launched = JSON.parse(fs.readFileSync(runRecordPath, "utf8"));
+    assert.equal(launched.model, "claude-sonnet-5.5");
+    assert.ok(launched.argv.includes("--continue"));
+    assert.equal(fs.readFileSync(path.join(claudeDir, "settings.json"), "utf8"), origClaudeSettings);
+
+    // 4. `uninstall` after config-free `auth` revokes server token and purges ~/.config/hallpass
+    assert.equal((await captureLogs(() => cliMain(["uninstall", "--origin", base]))).code, 0);
+    assert.equal(revoked, true);
+    assert.equal(fs.existsSync(path.join(dir, ".config", "hallpass")), false);
+
+    // 5. `setup claude-code --coexist` keeps ~/.claude/settings.json untouched and prints BOTH
+    // `npx hallpassai run claude --continue` and `~/.config/hallpass/bin/claude-hp` + plain `claude` note
+    const setupRes = await captureLogs(() =>
+      cliMain(["setup", "claude-code", "HPL-ABCD-2345", "--coexist", "--origin", base]),
+    );
+    assert.equal(setupRes.code, 0);
+    assert.equal(fs.readFileSync(path.join(claudeDir, "settings.json"), "utf8"), origClaudeSettings);
+    assert.match(setupRes.text, /npx hallpassai run claude --continue/);
+    assert.match(setupRes.text, /~\/\.config\/hallpass\/bin\/claude-hp/);
+    assert.match(setupRes.text, /Plain `claude` stays on your existing subscription/);
+
+    // 6. `auth --harness claude-code` interactive launch prompt uses updated $1.00 free credit / prepaid balance copy
+    const promptIn = new PassThrough();
+    const promptOut = new PassThrough();
+    let promptText = "";
+    promptOut.on("data", (chunk) => {
+      const str = chunk.toString("utf8");
+      promptText += str;
+      if (str.includes("[Y/n]:")) promptIn.end("n\n");
+    });
+    const prevNtc = process.env.NODE_TEST_CONTEXT;
+    delete process.env.NODE_TEST_CONTEXT;
+    try {
+      const exitPrompt = await captureLogs(() =>
+        cliMain(
+          ["auth", "HPL-ABCD-2345", "--harness", "claude-code", "--coexist", "--origin", base],
+          { interactive: true, input: promptIn, output: promptOut },
+        ),
+      );
+      assert.equal(exitPrompt.code, 0);
+    } finally {
+      if (prevNtc !== undefined) process.env.NODE_TEST_CONTEXT = prevNtc;
+    }
+    assert.match(promptText, /\(uses your \$1\.00 free credit or prepaid balance\) \[Y\/n\]: /);
+    assert.doesNotMatch(promptText, /\+\$9\.00/);
+  } finally {
+    process.env.HOME = prevHome;
+    process.env.PATH = prevPath;
+    if (prevCfg === undefined) delete process.env.HALLPASS_CONFIG_DIR;
+    else process.env.HALLPASS_CONFIG_DIR = prevCfg;
+    if (prevDisableKc === undefined) delete process.env.HALLPASS_DISABLE_KEYCHAIN;
+    else process.env.HALLPASS_DISABLE_KEYCHAIN = prevDisableKc;
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

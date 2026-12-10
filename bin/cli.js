@@ -35,7 +35,6 @@ import {
   fetchCatalogDetails,
   fetchCliUsage,
   parseCliTimeDuration,
-  formatCliTimeDuration,
   fetchCliTime,
   updateCliTime,
   verifyGatewayReachable,
@@ -45,7 +44,9 @@ import {
   buildCliMeta,
 } from "../src/client.js";
 import {
+  credentialsPath,
   readStoredCredentials,
+  storeCredential,
   getAnonymousId,
   telemetryDisabled,
 } from "../src/secrets.js";
@@ -1048,7 +1049,7 @@ export async function pickModelInteractive(
 const toolNames = { "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode", copilot: "Copilot CLI", cursor: "Cursor", cline: "Cline" };
 const nativeCommand = (agent) => agent === "claude-code" ? "claude" : agent;
 const coexistHint = {
-  "claude-code": "Use the separate Claude launcher printed after setup for HallPass.",
+  "claude-code": "Use `npx hallpassai run claude --continue` or `~/.config/hallpass/bin/claude-hp` for HallPass.",
   codex: "Use `codex -p hallpass` for HallPass.",
   opencode: "Choose a HallPass model from `/models` in OpenCode.",
   copilot: "Use the separate Copilot launcher printed after setup for HallPass.",
@@ -1086,8 +1087,14 @@ export async function main(
   const args = parseArgs(argv);
   if (!argv.length && interactiveTty) {
     const connected = Object.keys(readStoredCredentials().keys);
-    if (connected.length) {
-      console.log(`Configured tools: ${connected.map(cleanLog).join(", ")}. See routing with \`hallpassai status\`.`);
+    const configuredTools = connected.filter((k) => SUPPORTED_AGENTS.includes(k));
+    if (configuredTools.length) {
+      console.log(`Configured tools: ${configuredTools.map(cleanLog).join(", ")}. See routing with \`hallpassai status\`.`);
+      printHelp();
+      return 0;
+    }
+    if (connected.includes("default")) {
+      console.log("Signed in to HallPass (tool configs untouched). Run `hallpassai run <tool>` or `hallpassai setup <tool>`.");
       printHelp();
       return 0;
     }
@@ -1354,9 +1361,14 @@ export async function main(
   ) {
     if (!validateAgentFlag()) return 1;
     const creds = readStoredCredentials();
-    const entries = Object.entries(creds.keys || {}).filter(
+    const rawEntries = Object.entries(creds.keys || {}).filter(
       ([k]) => !args.agent || args.agent === "all" || k === args.agent,
     );
+    const toolEntries = rawEntries.filter(([k]) => SUPPORTED_AGENTS.includes(k));
+    const entries =
+      (!args.agent || args.agent === "all") && toolEntries.length
+        ? toolEntries
+        : rawEntries;
     const anonId = !telemetryDisabled() ? getAnonymousId() : undefined;
     if (!entries.length) {
       if (args.json) {
@@ -1523,7 +1535,7 @@ export async function main(
       );
       if (availMicros <= 0) {
         console.log(
-          `  ${yellow("!")} Out of credits — top up 2x packs at https://app.hallpassai.com/start.html#billing or run \`npx hallpassai pause\`.`,
+          `  ${yellow("!")} Out of credits — add a $5+ prepaid balance ($0 fee, never expires) at https://app.hallpassai.com/start.html?pack=deposit_5_v1#billing or run \`npx hallpassai pause\`.`,
         );
       }
     }
@@ -1764,20 +1776,23 @@ export async function main(
       return 0;
     }
     const configuredAgents = Object.keys(creds.keys || {}).filter(
-      (k) => k !== "cursor",
+      (k) => SUPPORTED_AGENTS.includes(k) && k !== "cursor",
     );
-    if (!configuredAgents.length) {
+    const defaultAuthEntry = creds.keys?.default || null;
+    if (!configuredAgents.length && !defaultAuthEntry) {
       const authCommand = "npx hallpassai auth" + (args.agent && args.agent !== "all" ? " --harness " + args.agent : "");
       console.error("Pair this terminal with HallPass to start a session.");
       console.error("\n  " + authCommand);
       console.error("\nOr open https://app.hallpassai.com/start.html#connect");
       return 1;
     }
-    if (args.agent && args.agent !== "all" && !creds.keys[args.agent]) {
+    if (args.agent && args.agent !== "all" && !creds.keys[args.agent] && !defaultAuthEntry) {
       console.error(`Set up ${args.agent} first with \`hallpassai setup ${args.agent}\`.`);
       return 1;
     }
-    const first = creds.keys[args.agent] || creds.keys[configuredAgents[0]];
+    const first =
+      (args.agent && creds.keys[args.agent]) ||
+      (configuredAgents.length ? creds.keys[configuredAgents[0]] : defaultAuthEntry);
     const catalogModels = await fetchCatalogDetails(
       { apiBase: first?.apiBase, origin: args.origin },
       fetcher ? { fetcher } : undefined,
@@ -1785,18 +1800,44 @@ export async function main(
     let chosenAgent =
       args.agent && args.agent !== "all" ? args.agent : null;
     if (!chosenAgent) {
+      const candidatePool = configuredAgents.length
+        ? configuredAgents
+        : detectInstalledAgents().filter((k) => k !== "cursor");
+      const fallbackPool = candidatePool.length ? candidatePool : ["claude-code"];
       if (args.modelArg) {
         const mObj = catalogModels.find((m) => m.id === args.modelArg);
         chosenAgent =
-          configuredAgents.find((a) =>
+          fallbackPool.find((a) =>
             isModelCompatibleWithAgent(a, mObj, catalogModels),
-          ) || configuredAgents[0];
+          ) || fallbackPool[0];
       } else {
-        chosenAgent = configuredAgents[0];
+        chosenAgent = fallbackPool[0];
       }
     }
-    const entry = creds.keys[chosenAgent];
-    const chosenModel = args.modelArg || entry.model;
+    const entry = creds.keys[chosenAgent] || defaultAuthEntry;
+    let chosenModel = args.modelArg || entry.model;
+    if (!args.modelArg && !creds.keys[chosenAgent] && catalogModels.length) {
+      const currentObj = catalogModels.find((m) => m.id === chosenModel);
+      if (currentObj && !isModelCompatibleWithAgent(chosenAgent, currentObj)) {
+        const fallbackModel =
+          (chosenAgent === "codex"
+            ? catalogModels.find(
+                (m) =>
+                  m.protocols?.includes("responses") &&
+                  (m.provider === "OpenAI" ||
+                    /^(?:gpt-|openai-gpt-|o[134]|codex)/i.test(m.id)),
+              )
+            : chosenAgent === "claude-code"
+              ? catalogModels.find(
+                  (m) =>
+                    m.protocols?.includes("messages") &&
+                    (m.provider === "Anthropic" || /^claude[-_]/i.test(m.id)),
+                )
+              : null) ||
+          catalogModels.find((m) => isModelCompatibleWithAgent(chosenAgent, m));
+        if (fallbackModel) chosenModel = fallbackModel.id;
+      }
+    }
     if (!isValidModelId(chosenModel)) {
       console.error(red(`Invalid model identifier: ${cleanLog(String(chosenModel))}`));
       return 1;
@@ -1838,7 +1879,9 @@ export async function main(
   if (args.command === "time") {
     if (!validateAgentFlag()) return 1;
     const creds = readStoredCredentials();
-    const configured = Object.keys(creds.keys || {});
+    const allKeys = Object.keys(creds.keys || {});
+    const configuredTools = allKeys.filter((k) => SUPPORTED_AGENTS.includes(k));
+    const configured = configuredTools.length ? configuredTools : allKeys;
     if (!configured.length) {
       console.error("No HallPass tools are paired yet. Run `npx hallpassai auth` first.");
       return 1;
@@ -1847,7 +1890,9 @@ export async function main(
       args.agent && args.agent !== "all"
         ? creds.keys[args.agent]
           ? [args.agent]
-          : []
+          : !args.installHooks && creds.keys.default
+            ? ["default"]
+            : []
         : configured;
     if (!targets.length) {
       console.error(`Set up ${args.agent} first with \`npx hallpassai setup ${args.agent}\`.`);
@@ -2007,10 +2052,11 @@ export async function main(
     if (!validateAgentFlag()) return 1;
     const creds = readStoredCredentials();
     const explicitAgent = Boolean(args.agent && args.agent !== "all");
-    const targets = explicitAgent
-      ? [args.agent]
-      : Object.keys(creds.keys || {});
-    if (!targets.length) {
+    const configuredTools = Object.keys(creds.keys || {}).filter((k) =>
+      SUPPORTED_AGENTS.includes(k),
+    );
+    const targets = explicitAgent ? [args.agent] : configuredTools;
+    if (!targets.length && !(!explicitAgent && creds.keys?.default)) {
       console.error(
         red(
           "No HallPass tools configured yet. Pair first at https://app.hallpassai.com/start.html#connect",
@@ -2019,7 +2065,7 @@ export async function main(
       return 1;
     }
 
-    const first = creds.keys[targets[0]];
+    const first = targets.length ? creds.keys[targets[0]] : creds.keys.default;
     if (!first) {
       console.error(
         red(
@@ -2158,6 +2204,32 @@ export async function main(
 
     const inferOfflineCompatible = () => true;
 
+    if (!targets.length && creds.keys?.default) {
+      const defEntry = creds.keys.default;
+      const nextModel = chosenModel || defEntry.model;
+      const nextReasoning =
+        chosenReasoning === "auto" || chosenReasoning === "none"
+          ? null
+          : chosenReasoning || defEntry.reasoning || null;
+      const saved = storeCredential("default", {
+        token: defEntry.token,
+        apiBase: defEntry.apiBase,
+        model: nextModel,
+        reasoning: nextReasoning,
+        mode: defEntry.mode || "coexist",
+      });
+      const rLabel = nextReasoning
+        ? ` (reasoning: ${cleanLog(nextReasoning)})`
+        : chosenReasoning === "auto" || chosenReasoning === "none"
+          ? " (reasoning: default)"
+          : "";
+      console.log(
+        `${green("✓")} Updated HallPass session default → model ${bold(cleanLog(nextModel))}${rLabel}`,
+      );
+      console.log(`  ${dim("updated")} ${saved.credentialsFile} (tool configs untouched)`);
+      return 0;
+    }
+
     const updatedAgents = [];
     for (const agent of targets) {
       if (chosenModel && !explicitAgent && targets.length > 1) {
@@ -2262,8 +2334,10 @@ export async function main(
       if (!args.agent) return 0;
     }
     const agent = args.agent;
-    savedSetup = !args.code && readStoredCredentials().keys[agent];
-    if (args.dryRun && !args.mode && !interactiveTty) args.mode = savedSetup?.mode || (agent === "cursor" ? "default" : "coexist");
+    const storedKeys = readStoredCredentials().keys || {};
+    const existingAgentSetup = !args.code ? storedKeys[agent] : null;
+    savedSetup = existingAgentSetup || (!args.code ? storedKeys.default : null);
+    if (args.dryRun && !args.mode && !interactiveTty) args.mode = existingAgentSetup?.mode || (agent === "cursor" ? "default" : "coexist");
     if (agent === "cursor" && args.mode === "coexist") {
       console.error("Cursor uses a manual model configuration in Settings → Models.");
       return 1;
@@ -2273,7 +2347,9 @@ export async function main(
         console.error("Choose --default to use HallPass credits or --coexist to keep your current default.");
         return 1;
       }
-      const keepDefault = savedSetup ? savedSetup.paused || savedSetup.mode === "coexist" : detectExistingSubscription(agent).detected;
+      const keepDefault = existingAgentSetup
+        ? existingAgentSetup.paused || existingAgentSetup.mode === "coexist"
+        : detectExistingSubscription(agent).detected;
       args.mode = await chooseSetupOption(`How should ${toolNames[agent]} use HallPass?`, [
         { value: "default", label: `Use HallPass credits when I open ${nativeCommand(agent)}` },
         { value: "coexist", label: `Keep my current default. ${coexistHint[agent]}` },
@@ -2305,12 +2381,14 @@ export async function main(
   }
 
   const parsedCode = args.code ? normalizeCode(args.code) : null;
-  if (!parsedCode && !savedSetup && !(setup && args.dryRun)) {
+  if (!parsedCode && !savedSetup && !((setup || args.command === "auth") && args.dryRun)) {
     console.error(
       red("Run `npx hallpassai auth` to sign in, or pass a pairing code (`npx hallpassai auth HP-XXXX-XXXX`)."),
     );
     return 1;
   }
+
+  const configFreeAuth = args.command === "auth" && !args.agent;
 
   if (args.dryRun) {
     const resolvedOrigin = resolveOrigin(parsedCode?.prefix, args.origin);
@@ -2318,23 +2396,46 @@ export async function main(
       resolvedOrigin === "https://app.hallpassai.com"
         ? "https://api.hallpassai.com/v1"
         : `${resolvedOrigin}/v1`;
+    if (configFreeAuth) {
+      console.log(
+        `${dim("→")} Previewing HallPass sign-in (no pairing code consumed, tool configs untouched)…`,
+      );
+      console.log(`\n${bold("[dry-run] auth")} (${credentialsPath()}):`);
+      console.log(
+        JSON.stringify(
+          {
+            keys: {
+              default: {
+                token: "hp_live_••••••••",
+                apiBase: previewApiBase,
+                model: "claude-sonnet-5.5",
+                mode: "coexist",
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
     const targetHarness = args.agent || "all";
     const agents =
       targetHarness === "all" ? detectInstalledAgents() : [targetHarness];
     const previewPayload = {
       token: "hp_live_••••••••",
       apiBase: previewApiBase,
-      model: "claude-sonnet-4-6",
+      model: "claude-sonnet-5.5",
       models: [
         {
-          id: "claude-sonnet-4-6",
-          name: "Claude Sonnet 4.6",
+          id: "claude-sonnet-5.5",
+          name: "Claude Sonnet 5.5",
           provider: "Anthropic",
           protocols: ["messages", "chat/completions"],
         },
         {
-          id: "gpt-5.4",
-          name: "GPT-5.4",
+          id: "gpt-6.1-sol",
+          name: "GPT-6.1 Sol",
           provider: "OpenAI",
           protocols: ["responses", "chat/completions"],
         },
@@ -2402,13 +2503,80 @@ export async function main(
       origin: args.origin,
       meta: claimMeta,
       expectedHarness: setup ? args.agent : undefined,
-      harnesses: setup ? [args.agent] : !args.agent || args.agent === "all" ? detectedForAll : undefined,
+      harnesses: setup
+        ? [args.agent]
+        : configFreeAuth
+          ? undefined
+          : !args.agent || args.agent === "all"
+            ? detectedForAll
+            : undefined,
       ...(fetcher ? { fetcher } : {}),
     });
     if (setup && claimed.harness !== args.agent && !claimed.tokensByHarness?.[args.agent]) {
       throw new Error(`This code belongs to ${cleanLog(claimed.harness)}. Generate a code for ${args.agent}.`);
     }
   }
+
+  if (configFreeAuth) {
+    try {
+      const saved = storeCredential("default", {
+        token: claimed.token,
+        apiBase: claimed.apiBase,
+        model: claimed.model,
+        reasoning: args.reasoning || null,
+        mode: "coexist",
+      });
+      const storeNote = saved.storedInKeychain
+        ? `${saved.credentialsFile} + macOS Keychain`
+        : saved.credentialsFile;
+      console.log(
+        `${green("✓")} Signed in to HallPass (tool configs untouched — credentials saved to ${storeNote}).`,
+      );
+      console.log(
+        `\n${bold("Next:")} Run \`npx hallpassai run claude --continue\` (or \`npx hallpassai run <tool>\`) for an isolated session, or \`npx hallpassai setup <tool>\` to configure a tool.`,
+      );
+      const reachable = await verifyGatewayReachable(
+        claimed,
+        fetcher ? { fetcher } : undefined,
+      );
+      if (reachable) {
+        console.log(
+          `${dim("✓ Verified gateway connection (0 credits used). Check balance anytime with `npx hallpassai usage`.")}`,
+        );
+      }
+      await sendPairingStatus(
+        {
+          origin: claimed.resolvedOrigin,
+          progressToken: claimed.progressToken,
+          phase: "configured",
+          meta: buildCliMeta({
+            cliVersion: pkg.version,
+            anonymousId: anonId,
+            modelId: claimed.model,
+            gatewayVerified: reachable,
+          }),
+        },
+        fetcher ? { fetcher } : undefined,
+      );
+      return 0;
+    } catch (err) {
+      await sendPairingStatus(
+        {
+          origin: claimed.resolvedOrigin,
+          progressToken: claimed.progressToken,
+          phase: "error",
+          errorCode: "cli_write_failed",
+          meta: buildCliMeta({
+            cliVersion: pkg.version,
+            anonymousId: anonId,
+          }),
+        },
+        fetcher ? { fetcher } : undefined,
+      );
+      throw err;
+    }
+  }
+
   const targetHarness = args.agent || claimed.harness;
   const agents =
     targetHarness === "all" ? detectedForAll : [targetHarness];
@@ -2497,6 +2665,8 @@ export async function main(
         if (setup) {
           if (chosenMode === "default") {
             console.log(`  New ${toolNames[agent]} chats use HallPass credits. Restore your default with \`hallpassai pause ${agent}\`.`);
+          } else if (agent === "claude-code") {
+            console.log("  Plain `claude` stays on your existing subscription (`~/.claude/settings.json` untouched).");
           } else {
             console.log(`  Plain ${nativeCommand(agent)} keeps your current default.`);
           }
@@ -2550,7 +2720,7 @@ export async function main(
         try {
           const ans = (
             await rl.question(
-              `\n${bold(`Press Enter to launch ${cleanLog(launchable.agent)} on ${cleanLog(launchable.res.appliedModel || claimed.model)} now`)} ${dim("(first prompt unlocks +$9.00 free credit) [Y/n]: ")}`,
+              `\n${bold(`Press Enter to launch ${cleanLog(launchable.agent)} on ${cleanLog(launchable.res.appliedModel || claimed.model)} now`)} ${dim("(uses your $1.00 free credit or prepaid balance) [Y/n]: ")}`,
             )
           )
             .trim()

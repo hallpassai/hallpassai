@@ -282,9 +282,11 @@ export function purgeHallpassDir(
   for (const fileName of [
     "copilot.env",
     "copilot.fish",
+    "copilot-providers.json",
     "claude-settings.json",
     "previous-state.json",
     "read-key.mjs",
+    "time-hook.mjs",
     "credentials.json",
     "telemetry.json",
   ]) {
@@ -343,9 +345,11 @@ const data = JSON.parse(fs.readFileSync(credPath, "utf8"));
 const keys = data && typeof data.keys === "object" ? data.keys : {};
 const entry = Object.hasOwn(keys, harness)
   ? keys[harness]
-  : Object.hasOwn(keys, "all")
-    ? keys.all
-    : null;
+  : Object.hasOwn(keys, "default")
+    ? keys.default
+    : Object.hasOwn(keys, "all")
+      ? keys.all
+      : null;
 if (!entry?.token) process.exit(1);
 process.stdout.write(entry.token);
 `;
