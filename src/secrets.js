@@ -330,7 +330,24 @@ import { spawnSync } from "node:child_process";
 const harness = process.argv[2] || "default";
 if (!/^[a-z0-9-]+$/.test(harness)) process.exit(1);
 
-if (process.platform === "darwin" && process.env.HALLPASS_DISABLE_KEYCHAIN !== "1") {
+const credPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "credentials.json");
+let entry = null;
+try {
+  const data = JSON.parse(fs.readFileSync(credPath, "utf8"));
+  const keys = data && typeof data.keys === "object" ? data.keys : {};
+  entry = Object.hasOwn(keys, harness)
+    ? keys[harness]
+    : Object.hasOwn(keys, "default")
+      ? keys.default
+      : Object.hasOwn(keys, "all")
+        ? keys.all
+        : null;
+} catch {}
+if (
+  entry?.keychain !== false &&
+  process.platform === "darwin" &&
+  process.env.HALLPASS_DISABLE_KEYCHAIN !== "1"
+) {
   const kc = spawnSync("/usr/bin/security", ["find-generic-password", "-a", harness, "-s", "hallpassai", "-w"], {
     encoding: "utf8",
     timeout: 2500,
@@ -340,16 +357,6 @@ if (process.platform === "darwin" && process.env.HALLPASS_DISABLE_KEYCHAIN !== "
     process.exit(0);
   }
 }
-const credPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "credentials.json");
-const data = JSON.parse(fs.readFileSync(credPath, "utf8"));
-const keys = data && typeof data.keys === "object" ? data.keys : {};
-const entry = Object.hasOwn(keys, harness)
-  ? keys[harness]
-  : Object.hasOwn(keys, "default")
-    ? keys.default
-    : Object.hasOwn(keys, "all")
-      ? keys.all
-      : null;
 if (!entry?.token) process.exit(1);
 process.stdout.write(entry.token);
 `;

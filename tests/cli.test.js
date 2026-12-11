@@ -41,6 +41,8 @@ import {
 } from "../bin/cli.js";
 
 const execFileAsync = promisify(execFile);
+// Never touch macOS Keychain during tests.
+process.env.HALLPASS_DISABLE_KEYCHAIN = "1";
 
 function withTempHome(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-cli-test-"));
@@ -258,11 +260,12 @@ test("codex adapter preserves [[array_of_tables]] & commented sections and runs 
     assert.match(toml, /\[mcp_servers\.demo\]/);
     assert.match(toml, /wire_api = "responses"/);
 
-    // Execute generated read-key.mjs inside spaced directory path
+    // Execute generated read-key.mjs inside spaced directory path even when the
+    // child environment omits HALLPASS_DISABLE_KEYCHAIN (e.g. sanitized helper env).
     const helper = helperScriptPath(home);
-    const { NODE_TEST_CONTEXT: _ntc1, ...cleanEnv1 } = process.env;
+    const { NODE_TEST_CONTEXT: _ntc1, HALLPASS_DISABLE_KEYCHAIN: _kc1, ...cleanEnv1 } = process.env;
     const out = spawnSync(process.execPath, [helper, "codex"], {
-      env: { ...cleanEnv1, HALLPASS_DISABLE_KEYCHAIN: "1" },
+      env: cleanEnv1,
       encoding: "utf8",
     });
     assert.equal(out.status, 0);
