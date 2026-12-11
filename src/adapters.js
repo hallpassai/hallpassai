@@ -657,6 +657,76 @@ function buildClaudeModelPickerOptions(chosenClaude, models = [], existingOption
   return options;
 }
 
+const OPENCODE_MAX_INPUT_TOKENS = 250000;
+const OPENCODE_DEFAULT_COMPACTION = Object.freeze({
+  auto: true,
+  background: true,
+  buffer: "20%",
+});
+const OPENCODE_DEFAULT_MEDIA_IMAGE = Object.freeze({
+  auto_resize: true,
+  max_width: 1280,
+  max_height: 1280,
+  max_base64_bytes: 196608,
+});
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function isDefaultOpencodeCompaction(val) {
+  if (!isPlainObject(val)) return false;
+  const keys = Object.keys(val);
+  return (
+    keys.length === 3 &&
+    val.auto === OPENCODE_DEFAULT_COMPACTION.auto &&
+    val.background === OPENCODE_DEFAULT_COMPACTION.background &&
+    val.buffer === OPENCODE_DEFAULT_COMPACTION.buffer
+  );
+}
+
+function isDefaultOpencodeMedia(val) {
+  if (!isPlainObject(val)) return false;
+  const keys = Object.keys(val);
+  if (keys.length !== 1 || keys[0] !== "image" || !isPlainObject(val.image)) {
+    return false;
+  }
+  const img = val.image;
+  const imgKeys = Object.keys(img);
+  return (
+    imgKeys.length === 4 &&
+    img.auto_resize === OPENCODE_DEFAULT_MEDIA_IMAGE.auto_resize &&
+    img.max_width === OPENCODE_DEFAULT_MEDIA_IMAGE.max_width &&
+    img.max_height === OPENCODE_DEFAULT_MEDIA_IMAGE.max_height &&
+    img.max_base64_bytes === OPENCODE_DEFAULT_MEDIA_IMAGE.max_base64_bytes
+  );
+}
+
+function mergeOpencodeSafetyConfig(currentCfg = {}) {
+  const curCompaction = isPlainObject(currentCfg?.compaction)
+    ? currentCfg.compaction
+    : null;
+  const hasCustomBuffer =
+    curCompaction &&
+    (curCompaction.buffer !== undefined || curCompaction.reserved !== undefined);
+  const compaction = {
+    auto: OPENCODE_DEFAULT_COMPACTION.auto,
+    background: OPENCODE_DEFAULT_COMPACTION.background,
+    ...(hasCustomBuffer ? {} : { buffer: OPENCODE_DEFAULT_COMPACTION.buffer }),
+    ...curCompaction,
+  };
+  const curMedia = isPlainObject(currentCfg?.media) ? currentCfg.media : null;
+  const curImage = isPlainObject(curMedia?.image) ? curMedia.image : null;
+  const media = {
+    ...curMedia,
+    image: {
+      ...OPENCODE_DEFAULT_MEDIA_IMAGE,
+      ...curImage,
+    },
+  };
+  return { compaction, media };
+}
+
 function buildOpencodeModelEntry(m, { chosenModel, ocEffort, prevEntry = null } = {}) {
   const canReason = Boolean(m.reasoning || supportsReasoningId(m.id));
   const ctxLimit =
@@ -665,6 +735,16 @@ function buildOpencodeModelEntry(m, { chosenModel, ocEffort, prevEntry = null } 
       : Number.isInteger(prevEntry?.limit?.context) && prevEntry.limit.context > 0
         ? prevEntry.limit.context
         : 128000;
+  const prevInput =
+    Number.isInteger(prevEntry?.limit?.input) &&
+    prevEntry.limit.input > 0 &&
+    prevEntry.limit.input <= ctxLimit
+      ? prevEntry.limit.input
+      : null;
+  const inputLimit =
+    ctxLimit > OPENCODE_MAX_INPUT_TOKENS
+      ? Math.min(prevInput ?? OPENCODE_MAX_INPUT_TOKENS, OPENCODE_MAX_INPUT_TOKENS)
+      : prevInput;
   const hasCost =
     typeof m.inputPerMillion === "number" &&
     typeof m.outputPerMillion === "number";
@@ -688,7 +768,11 @@ function buildOpencodeModelEntry(m, { chosenModel, ocEffort, prevEntry = null } 
     attachment: true,
     modalities: { input: ["text", "image"], output: ["text"] },
     ...(canReason ? { reasoning: true } : {}),
-    limit: { context: ctxLimit, output: 16384 },
+    limit: {
+      context: ctxLimit,
+      ...(inputLimit ? { input: inputLimit } : {}),
+      output: 16384,
+    },
     ...(costBlock ? { cost: costBlock } : {}),
     ...(canReason && ocEffort && m.id === chosenModel
       ? { options: { reasoningEffort: ocEffort } }
@@ -1185,9 +1269,12 @@ export function configureAgent(
       typeof currentCfg.model === "string" &&
       !currentCfg.model.startsWith("hallpass/");
 
+    const { compaction, media } = mergeOpencodeSafetyConfig(currentCfg);
     const nextCfg = {
       $schema: currentCfg.$schema || "https://opencode.ai/config.json",
       ...currentCfg,
+      compaction,
+      media,
       ...(effectiveMode === "default"
         ? { model: `hallpass/${chosenModel}` }
         : preserveExistingRootModel
@@ -1224,27 +1311,38 @@ export function configureAgent(
     const authContent = JSON.stringify(nextAuth, null, 2) + "\n";
 
     if (!dryRun) {
-      if (
-        effectiveMode === "default" &&
-        (typeof currentCfg.model !== "string" ||
-          !currentCfg.model.startsWith("hallpass/"))
-      ) {
-        savePreviousAgentState(
-          "opencode",
-          {
-            existed: fs.existsSync(configPath),
-            previousModel: currentCfg.model ?? null,
-          },
-          homeDir,
-        );
-      }
+      savePreviousAgentState(
+        "opencode",
+        {
+          existed: fs.existsSync(configPath),
+          previousModel:
+            typeof currentCfg.model === "string" &&
+            !currentCfg.model.startsWith("hallpass/")
+              ? currentCfg.model
+              : null,
+          hadCompaction: Object.hasOwn(currentCfg, "compaction"),
+          previousCompaction: currentCfg.compaction ?? null,
+          hadMedia: Object.hasOwn(currentCfg, "media"),
+          previousMedia: currentCfg.media ?? null,
+        },
+        homeDir,
+      );
       storeCredential(
         "opencode",
         { token, apiBase, model: chosenModel, reasoning: ocEffort, mode: effectiveMode },
         { homeDir },
       );
       const hasOtherProvider = Boolean(
-        Object.keys(currentCfg).some((k) => !["$schema", "model", "provider"].includes(k)) ||
+        Object.keys(currentCfg).some((k) => {
+          if (["$schema", "model", "provider"].includes(k)) return false;
+          if (k === "compaction" && isDefaultOpencodeCompaction(currentCfg.compaction)) {
+            return false;
+          }
+          if (k === "media" && isDefaultOpencodeMedia(currentCfg.media)) {
+            return false;
+          }
+          return true;
+        }) ||
           Object.keys(currentCfg.provider || {}).some((p) => p !== "hallpass") ||
           (typeof currentCfg.model === "string" && !currentCfg.model.startsWith("hallpass/")),
       );
@@ -2105,6 +2203,8 @@ export function buildEphemeralLaunchSpec(
     const inlineCfg = {
       $schema: "https://opencode.ai/config.json",
       model: `hallpass/${bareModel}`,
+      compaction: { ...OPENCODE_DEFAULT_COMPACTION },
+      media: { image: { ...OPENCODE_DEFAULT_MEDIA_IMAGE } },
       provider: {
         hallpass: {
           npm: "@ai-sdk/openai-compatible",
@@ -2500,6 +2600,16 @@ function surgicallyRestoreGlobalConfig(
         if (cur.provider && typeof cur.provider === "object") {
           delete cur.provider.hallpass;
           if (Object.keys(cur.provider).length === 0) delete cur.provider;
+        }
+        if (prev?.hadCompaction) {
+          cur.compaction = prev.previousCompaction;
+        } else if (isDefaultOpencodeCompaction(cur.compaction)) {
+          delete cur.compaction;
+        }
+        if (prev?.hadMedia) {
+          cur.media = prev.previousMedia;
+        } else if (isDefaultOpencodeMedia(cur.media)) {
+          delete cur.media;
         }
         unlinkBak(cfgPath);
       }

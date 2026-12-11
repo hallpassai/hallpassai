@@ -2003,3 +2003,126 @@ test("config-free `hallpassai auth`, Claude coexist next-step clarity, and prepa
   }
 });
 
+test("opencode adapter caps mega-context input limits, configures compaction & image resizing, preserves user overrides, and undoes cleanly", () =>
+  withTempHome((home) => {
+    const megaPayload = {
+      ...SAMPLE_PAYLOAD,
+      model: "abliteration-abliterated-model-large-flash",
+      models: [
+        ...SAMPLE_PAYLOAD.models,
+        {
+          id: "abliteration-abliterated-model-large-flash",
+          name: "Abliterated Large Flash",
+          protocols: ["chat/completions", "responses", "messages"],
+          reasoning: true,
+          contextLength: 1000000,
+          inputPerMillion: 0.71,
+          outputPerMillion: 1.42,
+        },
+        {
+          id: "claude-opus-4-6",
+          name: "Claude Opus 4.6",
+          protocols: ["chat/completions", "messages"],
+          reasoning: true,
+          contextLength: 200000,
+        },
+      ],
+    };
+
+    // 1. Fresh install: mega-context model gets limit.input=250000, <=250k models stay untouched
+    const first = configureAgent("opencode", megaPayload, { homeDir: home });
+    assert.equal(first.backup, null);
+    const cfgPath = path.join(home, ".config", "opencode", "opencode.json");
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.deepEqual(cfg.compaction, {
+      auto: true,
+      background: true,
+      buffer: "20%",
+    });
+    assert.deepEqual(cfg.media, {
+      image: {
+        auto_resize: true,
+        max_width: 1280,
+        max_height: 1280,
+        max_base64_bytes: 196608,
+      },
+    });
+    assert.deepEqual(
+      cfg.provider.hallpass.models["abliteration-abliterated-model-large-flash"].limit,
+      { context: 1000000, input: 250000, output: 16384 },
+    );
+    assert.deepEqual(cfg.provider.hallpass.models["claude-opus-4-6"].limit, {
+      context: 200000,
+      output: 16384,
+    });
+    assert.deepEqual(cfg.provider.hallpass.models["claude-sonnet-4-6"].limit, {
+      context: 128000,
+      output: 16384,
+    });
+
+    // 2. Re-running configureAgent must not create spurious .bak from HallPass-owned compaction/media
+    const second = configureAgent("opencode", megaPayload, { homeDir: home });
+    assert.equal(second.backup, null);
+
+    // 3. Ephemeral launch spec carries the same compaction, media.image, and capped input limit
+    const spec = buildEphemeralLaunchSpec("opencode", {
+      homeDir: home,
+      token: megaPayload.token,
+      apiBase: megaPayload.apiBase,
+      model: "abliteration-abliterated-model-large-flash",
+      catalogModels: megaPayload.models,
+    });
+    const inline = JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT);
+    assert.deepEqual(inline.compaction, { auto: true, background: true, buffer: "20%" });
+    assert.deepEqual(inline.media, {
+      image: {
+        auto_resize: true,
+        max_width: 1280,
+        max_height: 1280,
+        max_base64_bytes: 196608,
+      },
+    });
+    assert.deepEqual(
+      inline.provider.hallpass.models["abliteration-abliterated-model-large-flash"].limit,
+      { context: 1000000, input: 250000, output: 16384 },
+    );
+
+    // 4. Full undo removes fresh-install opencode.json cleanly
+    undoAgent("opencode", { homeDir: home, fullCleanup: true });
+    assert.equal(fs.existsSync(cfgPath), false);
+
+    // 5. Existing user compaction (using deprecated `reserved`) and media settings are preserved & restored on undo
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    const preUser = {
+      model: "anthropic/claude-sonnet-4-6",
+      compaction: { auto: true, reserved: 40000 },
+      media: { image: { max_width: 1600 } },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(preUser, null, 2));
+    const mergedRes = configureAgent("opencode", megaPayload, {
+      homeDir: home,
+      mode: "coexist",
+    });
+    assert.ok(mergedRes.backup?.endsWith(".hallpass.bak"));
+    const merged = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.deepEqual(merged.compaction, {
+      auto: true,
+      background: true,
+      reserved: 40000,
+    });
+    assert.equal(merged.compaction.buffer, undefined);
+    assert.deepEqual(merged.media, {
+      image: {
+        auto_resize: true,
+        max_width: 1600,
+        max_height: 1280,
+        max_base64_bytes: 196608,
+      },
+    });
+    undoAgent("opencode", { homeDir: home, fullCleanup: true });
+    const restored = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.deepEqual(restored.compaction, preUser.compaction);
+    assert.deepEqual(restored.media, preUser.media);
+    assert.equal(restored.provider, undefined);
+  }));
+
