@@ -89,7 +89,7 @@ npx hallpassai pause
 npx hallpassai pause codex --continue
 npx hallpassai resume
 
-# Check configured tools, $1 = $1 prepaid balance, and gateway health
+# Check configured tools, prepaid balance, and gateway health
 npx hallpassai usage
 npx hallpassai status
 npx hallpassai doctor

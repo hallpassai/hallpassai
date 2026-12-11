@@ -1787,7 +1787,7 @@ test("timed mode CLI command, ephemeral run --time across all harnesses, and zer
   }
 });
 
-test("config-free `hallpassai auth`, Claude coexist next-step clarity, and $1=$1 prepaid balance / claude-sonnet-5.5 strings", async () => {
+test("config-free `hallpassai auth`, Claude coexist next-step clarity, and prepaid balance / claude-sonnet-5.5 strings", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-auth-coexist-"));
   const fakeBin = path.join(dir, "fake-bin");
   const runRecordPath = path.join(dir, "claude-run.json");
