@@ -166,11 +166,13 @@ export interface HallPassProvider extends ProviderV2 {
     settings?: HallPassChatSettings,
   ): LanguageModelV2;
 
+  /** Requires a custom baseURL that supports embeddings. */
   textEmbeddingModel(
     modelId: HallPassEmbeddingModelId,
     settings?: HallPassEmbeddingSettings,
   ): EmbeddingModelV2<string>;
 
+  /** Requires a custom baseURL that supports embeddings. */
   embedding(
     modelId: HallPassEmbeddingModelId,
     settings?: HallPassEmbeddingSettings,

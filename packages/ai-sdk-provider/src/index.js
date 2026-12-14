@@ -583,6 +583,10 @@ export function createHallPass(options = {}) {
 
   const textEmbeddingModel = (modelId, settings) => {
     const validId = assertValidModelId(modelId, "textEmbeddingModel");
+    const host = new URL(baseURL).hostname.replace(/\.$/, "");
+    if (["api.hallpassai.com", "app.hallpassai.com", "hallpassai.com", "dev.hallpassai.com"].includes(host)) {
+      throw new Error("The HallPass gateway does not support embeddings. Use a compatible custom baseURL for this model.");
+    }
     if (typeof baseProvider.textEmbeddingModel === "function") {
       return baseProvider.textEmbeddingModel(validId, settings);
     }

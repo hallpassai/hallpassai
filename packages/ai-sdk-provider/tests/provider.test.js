@@ -162,7 +162,9 @@ test("createHallPass delegates cleanly to @ai-sdk/openai-compatible factory when
     id: "qwen3.8-27b",
     settings: undefined,
   });
-  assert.deepEqual(provider.textEmbeddingModel("text-embedding-3-small"), {
+  assert.throws(() => provider.textEmbeddingModel("text-embedding-3-small"), /does not support embeddings/);
+  const custom = createHallPass({baseURL: "https://compatible.example/v1", createOpenAICompatible: mockFactory});
+  assert.deepEqual(custom.textEmbeddingModel("text-embedding-3-small"), {
     kind: "textEmbeddingModel",
     id: "text-embedding-3-small",
     settings: undefined,
@@ -256,7 +258,7 @@ test("standalone chatModel/languageModel sends OpenAI-compatible POST /chat/comp
   );
 });
 
-test("default `hallpass` instance resolves process.env.HALLPASS_API_KEY lazily and supports textEmbeddingModel", async () => {
+test("default `hallpass` instance resolves process.env.HALLPASS_API_KEY lazily and only sends embeddings to custom endpoints", async () => {
   await withEnv(
     {
       HALLPASS_API_KEY: undefined,
@@ -285,6 +287,10 @@ test("default `hallpass` instance resolves process.env.HALLPASS_API_KEY lazily a
         );
       };
       try {
+        assert.throws(() => hallpass.textEmbeddingModel("embed"), /does not support embeddings/);
+        assert.throws(() => hallpass.embedding("embed"), /does not support embeddings/);
+        assert.equal(embedRequest, null);
+        process.env.HALLPASS_BASE_URL = "https://compatible.example/v1";
         const embedModel = hallpass.textEmbeddingModel(
           "text-embedding-3-small",
           { dimensions: 3 },
@@ -292,7 +298,7 @@ test("default `hallpass` instance resolves process.env.HALLPASS_API_KEY lazily a
         const res = await embedModel.doEmbed({ values: ["hello world"] });
         assert.equal(
           embedRequest.url,
-          "https://api.hallpassai.com/v1/embeddings",
+          "https://compatible.example/v1/embeddings",
         );
         assert.equal(
           embedRequest.init.headers.Authorization,

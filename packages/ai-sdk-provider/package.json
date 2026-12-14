@@ -1,6 +1,6 @@
 {
   "name": "@hallpassai/ai-sdk-provider",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "HallPass provider for the Vercel AI SDK.",
   "license": "MIT",
   "type": "module",

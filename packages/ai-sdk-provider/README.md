@@ -81,7 +81,7 @@ const { text } = await generateText({
 | `hallpass.languageModel(modelId, settings?)` | Returns a chat language model for `modelId`. |
 | `hallpass.chatModel(modelId, settings?)` | Returns a chat language model targeting `/v1/chat/completions`. |
 | `hallpass.completionModel(modelId, settings?)` | Returns a text completion model. |
-| `hallpass.textEmbeddingModel(modelId, settings?)` | Returns a text embedding model targeting `/v1/embeddings`. |
+| `hallpass.textEmbeddingModel(modelId, settings?)` | Available only for a custom `baseURL` that supports embeddings. The hosted HallPass API rejects this operation locally before sending any data. |
 
 ### Flagship Model IDs
 
