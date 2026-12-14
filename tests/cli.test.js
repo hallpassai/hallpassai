@@ -27,6 +27,7 @@ import {
   sendCliEvent,
   validateEndpointUrl,
   validateClaimPayload,
+  verifyGatewayReachable,
   shSingleQuote,
   upsertShellBlock,
   helperScriptPath,
@@ -2126,3 +2127,33 @@ test("opencode adapter caps mega-context input limits, configures compaction & i
     assert.equal(restored.provider, undefined);
   }));
 
+
+test("dry runs describe changes without printing any merged provider settings", () =>
+  withTempHome((home) => {
+    for (const [tool, relative, content] of [
+      ["opencode", ".config/opencode/opencode.json", '{"provider":{"other":{"options":{"apiKey":"existing-secret","headers":{"x-extra":"nested-secret"}}}}}'],
+      ["claude-code", ".claude/settings.json", '{"env":{"CUSTOM_AUTH":"existing-secret"}}'],
+      ["codex", ".codex/config.toml", '# existing-secret\n[model_providers.other]\nname = "nested-secret"\n'],
+    ]) {
+      const file = path.join(home, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content);
+      for (const mode of ["default", "coexist"]) {
+        const result = configureAgent(tool, SAMPLE_PAYLOAD, { homeDir: home, dryRun: true, mode });
+        assert.ok(result.files.length > 0);
+        assert.doesNotMatch(result.preview, /existing-secret|nested-secret/);
+        assert.ok(!result.preview.includes(SAMPLE_PAYLOAD.token));
+        assert.equal(fs.readFileSync(file, "utf8"), content);
+      }
+    }
+  }));
+
+test("gateway verification requires an authenticated catalog with a valid model", async () => {
+  for (const [status, body, expected] of [
+    [200, {}, false], [200, { data: [] }, false], [200, { data: [{}] }, false],
+    [503, {}, false], [200, { data: [{ id: "deepseek-v4.1-flash" }] }, true],
+  ]) {
+    const fetcher = async () => Response.json(body, { status });
+    assert.equal(await verifyGatewayReachable(SAMPLE_PAYLOAD, { fetcher }), expected);
+  }
+});

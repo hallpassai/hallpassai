@@ -361,7 +361,7 @@ export async function fetchLiveModels(
     const models = Array.isArray(body?.data)
       ? body.data.filter((m) => m && isValidModelId(m.id)).map((m) => m.id)
       : [];
-    return { ok: true, latencyMs: Date.now() - t0, models };
+    return { ok: models.length > 0, latencyMs: Date.now() - t0, models };
   } catch {
     return { ok: false, latencyMs: Date.now() - t0, models: [] };
   }

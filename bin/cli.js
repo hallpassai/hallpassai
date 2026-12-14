@@ -1476,8 +1476,7 @@ export async function main(
       const disk = inspectAgentConfig(agent);
       const activeModel = disk.diskModel || info.model;
       const activeReasoning = disk.diskReasoning ?? info.reasoning ?? null;
-      const modelOk =
-        !live.models.length || live.models.includes(activeModel);
+      const modelOk = live.models.includes(activeModel);
       const healthy = live.ok && disk.ok && modelOk;
       if (!healthy) allHealthy = false;
       toolStatuses.push({
@@ -2442,7 +2441,7 @@ export async function main(
       ],
     };
     console.log(
-      `${dim("→")} Previewing HallPass setup (no pairing code consumed)…`,
+      `${dim("→")} Previewing setup with example models. Existing settings and credentials are hidden. No pairing code is consumed.`,
     );
     for (const agent of agents) {
       const res = configureAgent(agent, previewPayload, {
@@ -2475,7 +2474,7 @@ export async function main(
     if (!savedReachable) {
       if (interactiveTty) {
         console.log(
-          dim(`Saved HallPass key for ${cleanLog(args.agent)} is no longer active; starting fresh sign-in…`),
+          dim(`Saved HallPass key for ${cleanLog(args.agent)} could not be verified. Starting fresh sign-in…`),
         );
         savedSetup = null;
         const authOrigin = resolveOrigin(null, args.origin);
@@ -2541,7 +2540,7 @@ export async function main(
       );
       if (reachable) {
         console.log(
-          `${dim("✓ Verified gateway connection (0 credits used). Check balance anytime with `npx hallpassai usage`.")}`,
+          `${dim("✓ Authenticated model catalog loaded. No model request was sent. Check balance with `npx hallpassai usage`.")}`,
         );
       }
       await sendPairingStatus(
@@ -2558,6 +2557,10 @@ export async function main(
         },
         fetcher ? { fetcher } : undefined,
       );
+      if (!reachable) {
+        console.error("Settings saved locally. Could not verify access to the model catalog. Run `npx hallpassai doctor` before sending requests.");
+        return 1;
+      }
       return 0;
     } catch (err) {
       await sendPairingStatus(
@@ -2681,7 +2684,7 @@ export async function main(
     );
     if (reachable) {
       console.log(
-        `${dim("✓ Verified gateway connection (0 credits used). Pause anytime with `npx hallpassai pause` · Cleanup with `npx hallpassai uninstall`.")}`,
+        `${dim("✓ Authenticated model catalog loaded. No model request was sent. After your first request, check its cost with `npx hallpassai usage`.")}`,
       );
     }
     if (!savedSetup) await sendPairingStatus(
@@ -2701,6 +2704,10 @@ export async function main(
       fetcher ? { fetcher } : undefined,
     );
 
+    if (!reachable) {
+      console.error("Settings saved locally. Could not verify access to the model catalog. Run `npx hallpassai doctor` before sending requests.");
+      return 1;
+    }
     const launchable =
       configuredResults.length === 1 &&
       configuredResults[0].agent !== "cursor"

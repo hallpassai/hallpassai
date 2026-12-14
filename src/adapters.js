@@ -804,6 +804,12 @@ function resolveShellRcTarget(homeDir, shell = "/bin/zsh") {
   return { rcPath: path.join(homeDir, ".zshrc"), isFish: false };
 }
 
+// Existing configuration can contain secrets under arbitrary fields, even in
+// comments or provider URLs. Never serialize merged files into preview output.
+function setupPreview(model) {
+  return JSON.stringify({ exampleModel: model, credential: "hp_live_••••••••" }, null, 2);
+}
+
 export function configureAgent(
   agent,
   payload,
@@ -955,7 +961,7 @@ export function configureAgent(
         appliedModel: chosenClaude,
         appliedReasoning: claudeEffort,
         files: [sideSettingsPath],
-        preview: content,
+        preview: setupPreview(chosenClaude),
       };
     }
 
@@ -1056,7 +1062,7 @@ export function configureAgent(
       appliedModel: chosenClaude,
       appliedReasoning: claudeEffort,
       files: [settingsPath],
-      preview: content,
+      preview: setupPreview(chosenClaude),
     };
   }
 
@@ -1138,7 +1144,7 @@ export function configureAgent(
         appliedModel: compatible,
         appliedReasoning: codexEffort,
         files: [configPath, profilePath],
-        preview: `# ~/.codex/hallpass.config.toml\n${profileContent}\n# ~/.codex/config.toml\n${content}`,
+        preview: setupPreview(compatible),
       };
     }
 
@@ -1201,7 +1207,7 @@ export function configureAgent(
       appliedModel: compatible,
       appliedReasoning: codexEffort,
       files: [configPath],
-      preview: content,
+      preview: setupPreview(compatible),
     };
   }
 
@@ -1374,7 +1380,7 @@ export function configureAgent(
       appliedModel: chosenModel,
       appliedReasoning: ocEffort,
       files: [configPath, authPath],
-      preview: cfgContent,
+      preview: setupPreview(chosenModel),
     };
   }
 
@@ -1466,7 +1472,7 @@ export function configureAgent(
         appliedModel: chosenModel,
         appliedReasoning: null,
         files: [envPath],
-        preview: envContent,
+        preview: setupPreview(chosenModel),
       };
     }
 
@@ -1524,7 +1530,7 @@ export function configureAgent(
       appliedModel: chosenModel,
       appliedReasoning: null,
       files: [envPath, rcPath],
-      preview: envContent,
+      preview: setupPreview(chosenModel),
     };
   }
 
@@ -1629,7 +1635,7 @@ export function configureAgent(
       appliedModel: chosenModel,
       appliedReasoning: clineThinking,
       files: [providersPath],
-      preview: cfgContent,
+      preview: setupPreview(chosenModel),
     };
   }
 

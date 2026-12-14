@@ -100,6 +100,10 @@ npx hallpassai uninstall
 npx hallpassai uninstall --harness codex
 ```
 
+Preview setup with `npx hallpassai setup opencode --dry-run`. The preview lists target files and uses example model names. It hides existing configuration values and does not redeem a pairing code. Use the current command copied from Connect to keep your selected model. If you keep another provider as the default, start Flash with `opencode -m hallpass/deepseek-v4.1-flash`.
+
+Setup checks that the authenticated model catalog loads without sending a billable model request. If the local settings were saved but the check failed, setup exits with status 1. Check connectivity with `npx hallpassai doctor` before trying again. After a request, `npx hallpassai usage --json` shows recent model IDs, status and costs in millionths of a dollar.
+
 To go back to ChatGPT, close the Codex conversation and run `npx hallpassai pause codex`. When restoring a ChatGPT login, this also routes saved HallPass threads to ChatGPT. Reopen the thread with `codex resume`. Use `npx hallpassai pause codex --continue --model <subscription-model>` if the original model is unavailable on your plan or your Codex picker hides the thread. Resuming sends the prior conversation to the chosen provider. Some providers reject model-specific history.
 
 Earlier releases of `add` changed the active model for Codex and Copilot. Use `hallpassai use <model> --harness codex` or `--harness copilot` for that operation.
